@@ -110,7 +110,7 @@ MUSE_GLIMMER = ModelManifest(
     model_impl="tileinfer.bridge.models.muse_glimmer",
     parallel=("single", "tp"),
     reasoning_parser="atem",
-    reasoning_parser_impl="tileinfer.bridge.models.atem:AtemReasoningParser",
+    reasoning_parser_impl="tileinfer.bridge.parsers.atem:AtemReasoningParser",
     support={
         "text": "verified",
         "vision": "not_implemented",

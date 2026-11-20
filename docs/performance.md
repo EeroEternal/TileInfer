@@ -157,7 +157,13 @@ python3 scripts/ti_trace.py run --preset smoke
 采 TTFT/TPOT/吞吐、把 `plan.json`/`meta.json`/`summary.md`/`stages.csv`/`raw/serve.log`
 落到 `trace_out/<时间戳>-<预设>/`。
 
-分段计时的环境变量（`tileinfer/serving/phases.py`）：
+**v3 的压测入口是 `scripts/bench_v3.py`**：只走 OpenAI HTTP（`/v1/completions` 流式），
+默认厂商后端与图捕获路径，不设置 `--attention-backend CUSTOM`、不读 `TILEINFER_PHASE_*`。
+它输出 TTFT/TPOT 的 JSON，用于冒烟与相对比较；C4 证据仍按
+[acceptance](acceptance.md) 的流程采。`scripts/ti_trace.py` 与 `benchmarks/*.sh` 属于 v2
+对照（CUSTOM 后端 + 相位计时），**不是 v3 默认入口**，历史数据也不改写成 v3 结果。
+
+分段计时的环境变量（实现位于 research 发行版 `tileinfer/serving/phases.py`，生产包不含）：
 
 | 变量 | 作用 |
 |---|---|

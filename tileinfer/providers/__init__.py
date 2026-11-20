@@ -20,9 +20,13 @@ importable and has no compatibility shims in the installed package; v3 code must
 
 from __future__ import annotations
 
-import pkgutil
+import os
 
-__path__ = pkgutil.extend_path(__path__, __name__)  # type: ignore[name-defined]
+_RESEARCH_SRC = os.environ.get("TILEINFER_RESEARCH_SRC", "").strip()
+if _RESEARCH_SRC:
+    _overlay = os.path.join(_RESEARCH_SRC, "tileinfer", "providers")
+    if os.path.isdir(_overlay) and _overlay not in __path__:  # type: ignore[name-defined]
+        __path__.append(_overlay)  # type: ignore[name-defined]
 
 from .catalog import ROUTE_O_PROVIDERS
 from .global_ import GLOBAL_PROVIDERS

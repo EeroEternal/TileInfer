@@ -11,16 +11,22 @@ runtime.
 from __future__ import annotations
 
 import importlib
-import pkgutil
+import os
 from typing import Any
 
 from ._version import __version__
 
-#: A separately installed research distribution (or a dev checkout via
-#: ``PYTHONPATH=research/src``) contributes submodules under the same package name.  This is
-#: a no-op when only the production wheel is installed, and it never shadows production files
-#: because the two distributions ship disjoint file sets.
-__path__ = pkgutil.extend_path(__path__, __name__)  # type: ignore[name-defined]
+#: A separately installed research wheel puts its files *inside* the same ``tileinfer``
+#: directory, so no path work is needed.  A dev checkout is different: set
+#: ``TILEINFER_RESEARCH_SRC=<repo>/research/src`` (the repo ``conftest.py`` does it for pytest)
+#: and the overlay is appended explicitly.  Deliberately no ``extend_path``: scanning
+#: ``sys.path`` would also pick up a stale second checkout of the package, which is a silent
+#: mix of two versions.
+_RESEARCH_SRC = os.environ.get("TILEINFER_RESEARCH_SRC", "").strip()
+if _RESEARCH_SRC:
+    _overlay = os.path.join(_RESEARCH_SRC, "tileinfer")
+    if os.path.isdir(_overlay) and _overlay not in __path__:  # type: ignore[name-defined]
+        __path__.append(_overlay)  # type: ignore[name-defined]
 
 #: Historical names, kept importable but resolved on first access.
 _RESEARCH_EXPORTS = {
@@ -48,8 +54,8 @@ def __getattr__(name: str) -> Any:
         module = importlib.import_module(module_name)
     except ImportError as exc:  # pragma: no cover - exercised by the no-research test
         raise ImportError(
-            f"{name!r} lives in the optional 'tileinfer-research' distribution "
-            f"(pip install tileinfer-research); v3 serving does not need it"
+            f"{name!r} needs the optional 'tileinfer-research' distribution or one of its "
+            f"dependencies (pip install tileinfer-research); v3 serving does not need it: {exc}"
         ) from exc
     value = getattr(module, attribute)
     globals()[name] = value

@@ -17,10 +17,33 @@ v2 的说明见 [`v2/README.md`](v2/README.md)。v3 的规则见
 
 ## 边界
 
-* **不打包**：`pyproject.toml` 只包含 `tileinfer*`，`pip install tileinfer` 不会带上 `legacy/`。
+* **不打包**：生产 `pyproject.toml` 只包含 `tileinfer*`，`pip install tileinfer` 不会带上
+  `legacy/`；research 发行版也不包含它。
 * **不测试**：不参与 `pytest tests`，CI 也不跑。
 * **不回收**：新代码不得 `import legacy.*`，也不得再往这里加东西——它只会缩小，不会长大。
   主树的守卫（`tests/test_layer_deps.py`、`tests/test_v3_*`）保证 v3 live 路径不引用 v2。
+* **方向是单向的**：主树不依赖 legacy；但 legacy 反向依赖主树，不能当作“自包含快照”。
+  已知依赖：`tileinfer.contracts`/`tileinfer.providers`（共享 Provider 实现）、
+  `tileinfer.serving.flags`（现由 research 的 shim 转接到 `tileinfer.providers.flags`）、
+  `tileinfer.kernels`/`tileinfer.attention`（research 发行版），以及 `tileinfer.bridge` 的
+  少量安装辅助。删除或移动主树模块前必须先用下面的复现环境跑一次 legacy 导入烟测。
+
+## 复现环境
+
+legacy 不做数值承诺，只保证“能 import、能起旧配置”。复现时固定一个 Git 快照，不要用
+latest 主树：
+
+```bash
+git worktree add /tmp/tileinfer-legacy <commit-or-tag>
+cd /tmp/tileinfer-legacy
+python -m venv .venv && . .venv/bin/activate
+python -m pip install -e .            # 生产包
+python -m pip install ./research      # 旧 SDK / kernels / serving
+python -m pytest legacy/tests -q      # 仅 legacy 自带的离线用例（无设备时自动 skip）
+```
+
+生产包与 research 包共享 `tileinfer` 包名但文件不相交，两个都装才能覆盖 legacy 的 import
+面；只装生产包时 legacy 的 SDK 路径会以“缺少可选依赖”报错，这是预期行为。
 
 ## 什么时候删
 

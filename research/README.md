@@ -27,8 +27,9 @@ pip install ./research           # 可选研发包（与生产包文件集合不
 PYTHONPATH=research/src .venv_v3/bin/python -m pytest tests/
 ```
 
-`tileinfer/__init__.py` 通过 `pkgutil.extend_path` 接纳同名的 research 目录，未安装
-research 时该机制不产生任何效果。
+开发检出里 `tileinfer/__init__.py` 只认显式设置的 `TILEINFER_RESEARCH_SRC`（仓库
+`conftest.py` 会自动设置），不扫描 `sys.path`，避免把另一份旧 checkout 混进来；
+未设置时没有任何效果，`tileinfer.BatchAttention` 会以“可选依赖缺失”报错。
 
 ## 边界
 

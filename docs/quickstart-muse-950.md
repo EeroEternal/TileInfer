@@ -29,7 +29,8 @@ export ACL_OP_INIT_MODE=1
 export LD_LIBRARY_PATH=/path/to/glibcxx:$LD_LIBRARY_PATH
 export PYTHONPATH=/path/to/cann-9.3.0/python/site-packages:/path/to/cann-9.3.0/opp/built-in/op_impl/ai_core/tbe
 export TILELANG_CACHE_DIR=$HOME/.cache/tilelang-ascend950   # writable local disk
-export TILEINFER_MANIFEST=muse_glimmer
+# TILEINFER_MANIFEST 只在自动匹配失败时作为显式覆盖；正常情况下启动流程读
+# config.json 的 architectures 就能匹配到 muse_glimmer 声明。
 export ASCEND_RT_VISIBLE_DEVICES=<free card id>             # do not assume card 0
 source <repo>/.venv/bin/activate
 ```
@@ -65,6 +66,11 @@ Notes:
   TTFT (1K: 424→328 ms; 8K: 1998→1260 ms on the validation box). Use `--enforce-eager` only
   when memory is tight or when debugging.
 - The ATEM parser is required for this checkpoint: content arrives in the `reasoning` channel
+- 启动时 TileInfer 在 `EngineArgs.create_model_config` 里读 checkpoint 配置、决策并写出
+  完整 plan（`TILEINFER_PLAN`），随后注册 config/model/parser；EngineCore 与 worker
+  继承同一份 plan。若要部署期先审计划，改用
+  `python -m tileinfer.cli.plan build --model <ckpt> --out plan.json` 并显式
+  `export TILEINFER_PLAN=plan.json`。
   until the model switches to the user channel.
 
 ## 4.1 TP=2

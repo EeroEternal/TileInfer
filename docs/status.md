@@ -12,6 +12,42 @@
 > **2026-11-19 适配层统一重构**：provider 统一 registry、安装结果统一 `InstallResult`、
 > plan 记录 mechanisms/hooks、install/doctor 共用 runtime gate、`support` 改为受校验的
 > `SupportSpec`；目标用例与 LFM3/Muse/Nemotron 真权重 C1 已重跑。
+>
+> **2026-11-20 结构优化 P0–P3（CPU 验证，设备回归待排）**：
+> 1) 决策唯一真源（`TILEINFER_PROVIDERS` 恢复为 `GLOBAL_PROVIDERS` 同一对象别名，
+>    `resolve/vendor.py` 兼容重导出恢复）；`covers` 改为闭集、`ProviderSpec` 构造即校验；
+>    删除 `TILEINFER_ALLOW_UNSERVABLE` 与交付 CLI 的 `--allow-candidates`。
+> 2) 启动流程改为 `EngineArgs.create_model_config` 内决策 + 前置注册、`create_engine_config`
+>    后复核；无默认 Qwen 回退；未纳管模型不注入，必需适配失败则拒绝启动；Ray 与独立
+>    draft 明确拒绝。
+> 3) 生产 wheel 与 `tileinfer-research` 分离：attention/kernels/serving/testing/metadata/
+>    plan/utils/DSV4.1/fused_moe_oot 迁入 `research/src`，两 wheel 文件交集为空；A/B 开关
+>    留在 `providers/flags.py`；删除空占位包 `aot/`、`weights/`。
+> 4) MuseGlimmer 拆为轻 `config`/`__init__` + 重 `runtime`，注册路径不变；ATEM parser 迁到
+>    `bridge/parsers/atem.py`（旧路径 re-export，locator 变化会生成新 plan id）。
+>
+> 验证：`tests/test_layer_deps.py`（含生产不得 import research、字符串 locator 两条新守卫）、
+> `test_v3_contracts`、`test_autostart`、`test_p0/p1/p2`、`test_v3_impl_table`、
+> `test_nemotron_offline`、`test_serving_flags`、`test_atem_reasoning` 等按文件单独通过；
+> 两个 wheel 已构建并核对文件集合；在独立 venv 里共同安装、卸载 research 后主包仍可
+> 导入（未安装 torch 的 venv 只能验证主包与文件归属，SDK 数值不在其中）。
+>
+> **2026-11-20 远端（192.168.235.16，8×Ascend950PR）结构验证**：把工作树同步到
+> `/tmp/tileinfer-check`，在真实机器上跑了导入边界、AST 守卫和启动链路：
+> - 生产树 + research overlay 的导入边界用例、`test_v3_contracts`、`test_autostart`、
+>   `test_serving_flags` 全部通过（用 `-S` 隔离掉宿主机上另一份 editable 安装后）。
+> - **真实启动**：`vllm.entrypoints.openai.api_server` 未设置 `TILEINFER_MANIFEST`/`TILEINFER_PLAN`，
+>   bridge 自动匹配到 MuseGlimmer 与 LFM3 声明并写出完整 plan；同一模型在两个 venv
+>   （transformers 4.57.6 / 5.17.0）下 plan id 一致（Muse `812db7484a8e571d`，
+>   LFM3 `d0ded082891fbb99`），说明决策与版本环境无关的部分稳定。
+> - LFM3-1.7B 在卡 1（`--gpu-memory-utilization 0.2 --enforce-eager`）**40 s 内 /health 通过**，
+>   权重加载、KV 缓存分配、接入点安装均完成。
+> - **未完成 C1–C4**，原因是宿主环境而非本次代码：首请求在 vllm-ascend 的
+>   `_compute_slot_mapping_kernel[...]` 处报 `TypeError: 'function' object is not subscriptable`，
+>   该环境的 Triton 3.9 只带 amd/nvidia backend（无 NPU backend），`@triton.jit` 退化为普通函数；
+>   Muse 的 tokenizer 在 transformers 4.57.6 下报 `TokenizersBackend` 不存在，换 5.17.0 后
+>   tokenizer 正常但同样卡在上述 Triton 路径；且当时 8 张卡均被其他作业占用 48–52 GB HBM，
+>   30B 权重放不下（未干扰他人进程）。**这些数字不能当作 C1–C4 证据。**
 
 ---
 

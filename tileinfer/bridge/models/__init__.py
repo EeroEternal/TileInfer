@@ -8,8 +8,8 @@ architecture already exists upstream and the declaration leaves ``model_impl`` e
   (``MuseGlimmerForConditionalGeneration``) plus the ``AutoConfig`` shim.
 * :mod:`.lfm3` — out-of-tree registration actors for LFM3: transformers/rope compatibility
   plus the ``Lfm3ForCausalLM`` class-path registration.
-* :mod:`.atem` — the checkpoint's private channel reasoning parser
-  (``--reasoning-parser atem``).
+* :mod:`.atem` — deprecated re-export of the parser, which now lives in
+  ``tileinfer.bridge.parsers.atem`` (``--reasoning-parser atem``).
 
 The model stays out of ``tileinfer/models/`` on purpose: that layer is engine-free by rule so
 it can be constructed and tested on a CPU box without vLLM.  This package is the opposite

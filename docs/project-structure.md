@@ -14,7 +14,8 @@
 
 - research 不提供 `tileinfer/__init__.py`、`tileinfer/models/__init__.py`、
   `tileinfer/providers/__init__.py`；卸载 research 不会删除生产文件。
-- 生产包通过 `pkgutil.extend_path` 接纳同名 overlay；未安装 research 时无任何影响。
+- 开发检出通过 `TILEINFER_RESEARCH_SRC`（`conftest.py` 自动设置）显式追加 overlay；
+  生产环境由两个 wheel 的目录合并完成，未安装 research 时无任何影响。
 - 生产代码不得 import research 模块（`tests/test_layer_deps.py` 里有一条 AST 守卫）；
   需要共享的实现放在生产包内，例如 A/B 开关在 `tileinfer/providers/flags.py`。
 

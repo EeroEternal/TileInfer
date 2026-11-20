@@ -13,12 +13,19 @@
 | L3 契约 | `tileinfer/contracts/` | 标准库 | 引擎、模型实现 |
 | L4 Provider 声明/实现 | `tileinfer/providers/` | `contracts`、torch | vLLM / vllm-ascend |
 | L5 Bridge / 模型 payload | `tileinfer/bridge/` | vLLM、vllm-ascend、providers、models | 被 L1–L4 import |
+| R 可选研发 | `research/src/tileinfer/` | torch、生产包 | 生产代码反向 import |
 
 硬规则：
 
 - **只有 `tileinfer/bridge/` 可以 import vLLM / vllm-ascend。**
 - 会 import vLLM 的模型类放在 `tileinfer/bridge/models/`，不要放回 `tileinfer/models/`。
 - `tileinfer/models/` 只放 engine-free 的配置、布局、兼容和纯数学代码。
+- **生产包不得 import `research/src/tileinfer/` 下的模块**（attention/kernels/serving/
+  testing/metadata/plan/utils/DSV4.1/fused_moe_oot）。需要共享的实现放生产包，例如 A/B
+  开关在 `tileinfer/providers/flags.py`；历史名字只允许通过 `tileinfer/__init__.py` 的
+  懒加载 alias 暴露。`tests/test_layer_deps.py` 有两条守卫：AST 扫描和字符串 locator。
+- research 发行版不得提供 `tileinfer/__init__.py`、`tileinfer/models/__init__.py`、
+  `tileinfer/providers/__init__.py`，否则两个 wheel 会互相覆盖。
 - `legacy/v2/` 是历史归档，不新增功能、不新增测试、不 import。
 - 新代码不得引入 `tileinfer.vllm` 路径。
 
@@ -26,12 +33,17 @@
 
 ```text
 manifest 声明
-  → resolve.decide 生成 Plan
-  → bridge 读取 Plan
-  → ModelAdapters 统一注册
-  → 对应 seam 安装 provider / 模型 / parser
+  → 启动时读 checkpoint config 匹配声明（或部署期 plan build）
+  → resolve.decide 生成完整 Plan，导出 TILEINFER_PLAN
+  → bridge 在 ModelConfig 构造前完成 config/model/parser 注册
+  → 按 Plan 安装 provider / 模型 / parser / 接入点
+  → create_engine_config 返回后用最终 VllmConfig 复核
   → doctor / C1–C4 验证
 ```
+
+决策默认发生在 `EngineArgs.create_model_config()`（模型已知、ModelConfig 未建），
+`TILEINFER_PLAN` 显式指定时沿用部署期计划；两种路径都必须在 `create_engine_config`
+之后复核架构、并行轴与声明上下文上限，不一致即拒绝启动。
 
 模型事实只写在 manifest，不要写在 bridge、provider 或测试代码里。
 

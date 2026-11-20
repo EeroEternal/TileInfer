@@ -8,7 +8,7 @@ loaded and unit-tested on a CPU box with no vLLM and no NPU:
 
 DeepSeek-V4.1-Flash (``tileinfer.models.dsv41``) is research, not production: it moved to the
 ``tileinfer-research`` distribution (``research/src/tileinfer/models/dsv41``).  The optional
-portion is picked up through ``pkgutil.extend_path`` below.
+portion is picked up through ``TILEINFER_RESEARCH_SRC`` below.
 
 Hard rule (mirrors ``docs/plan-vllm-native-backend.md`` §2): nothing under ``tileinfer/models``
 imports ``vllm``, ``torch_npu`` or ``vllm_ascend``.  The v3 engine adapter lives in
@@ -18,8 +18,12 @@ The v2 adapter is archived at ``legacy/v2/tileinfer/vllm/models/<arch>.py``.
 
 from __future__ import annotations
 
-import pkgutil
+import os
 
-__path__ = pkgutil.extend_path(__path__, __name__)  # type: ignore[name-defined]
+_RESEARCH_SRC = os.environ.get("TILEINFER_RESEARCH_SRC", "").strip()
+if _RESEARCH_SRC:
+    _overlay = os.path.join(_RESEARCH_SRC, "tileinfer", "models")
+    if os.path.isdir(_overlay) and _overlay not in __path__:  # type: ignore[name-defined]
+        __path__.append(_overlay)  # type: ignore[name-defined]
 
 __all__ = ["lfm3", "state_layout"]

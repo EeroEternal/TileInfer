@@ -318,7 +318,7 @@ def test_muse_declaration_matches_the_checkpoint_facts() -> None:
     assert m.attention.num_heads == 32 and m.attention.num_kv_heads == 2
     assert Capability.ATTENTION_SLIDING.value in m.required_capabilities
     assert m.model_impl == "tileinfer.bridge.models.muse_glimmer"
-    assert m.reasoning_parser_impl == "tileinfer.bridge.models.atem:AtemReasoningParser"
+    assert m.reasoning_parser_impl == "tileinfer.bridge.parsers.atem:AtemReasoningParser"
     assert m.reasoning_parser == "atem"
     # C2 is frozen once the float32 oracle has run on the real weights
     assert m.benchmark
@@ -424,3 +424,18 @@ def test_v2_tree_lives_only_under_legacy() -> None:
     root = Path(__file__).resolve().parents[1]
     assert not (root / "tileinfer" / "vllm").exists()
     assert (root / "legacy" / "v2" / "tileinfer" / "vllm").is_dir()
+
+
+def test_atem_locator_move_changes_the_plan_id_but_keeps_old_plans_loadable() -> None:
+    """A locator is part of the plan's identity: the move must mint a new id, not rewrite one."""
+    plan, _report = decide(MUSE_GLIMMER, _vendor_env())
+    old_payload = {
+        **plan.as_dict(),
+        "reasoning_parser_impl": "tileinfer.bridge.models.atem:AtemReasoningParser",
+        "plan_id": "",
+    }
+    old = Plan.from_dict(old_payload)
+    assert old.reasoning_parser_impl == "tileinfer.bridge.models.atem:AtemReasoningParser"
+    assert old.plan_id != plan.plan_id
+    # Re-serialising a historical plan reproduces its id: the old evidence stays checkable.
+    assert Plan.from_dict(old.as_dict()).plan_id == old.plan_id

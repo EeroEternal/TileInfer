@@ -28,20 +28,14 @@ PACKAGE = ROOT / "tileinfer"
 #: Engine-free paths (relative to ``tileinfer/``).  The v2 tree is no longer under ``tileinfer/``;
 #: it is archived at ``legacy/v2/tileinfer/vllm`` and is not importable.
 ENGINE_FREE_PATHS: Tuple[str, ...] = (
-    "serving",
-    "attention",
+    "__init__.py",
     "contracts",
     "manifests",
     "resolve",
     "providers",
     "models",
-    "aot",
     "observ",
     "cli",
-    "metadata.py",
-    "plan.py",
-    "utils.py",
-    "testing",
 )
 
 FORBIDDEN_ANY_LEVEL = ("vllm", "vllm_ascend")
@@ -179,4 +173,32 @@ def test_research_overlay_does_not_shadow_production_package_files() -> None:
     assert not shadowing, (
         "the research distribution must not provide these package files, which belong to the "
         f"production wheel: {shadowing}"
+    )
+
+
+def test_production_never_names_an_engine_locator() -> None:
+    """String locators register classes too: a ``"vllm....:Class"`` string is an import.
+
+    ``bridge/`` is exempt because registering vendor classes by path is its job.  Everywhere
+    else a locator string means the module is doing engine work without importing the engine,
+    which the import guard above cannot see.
+    """
+    offenders = []
+    for path in PACKAGE.rglob("*.py"):
+        relative = path.relative_to(PACKAGE).as_posix()
+        if relative.startswith("bridge/"):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                continue
+            value = node.value.strip()
+            if ":" not in value:
+                continue
+            module = value.split(":", 1)[0]
+            if any(_matches(module, prefix) for prefix in FORBIDDEN_ANY_LEVEL):
+                offenders.append(f"{relative}:{node.lineno} names {value!r}")
+    assert not offenders, (
+        "production files outside bridge/ name engine locators as strings: "
+        f"{offenders}. Move the engine-facing code into tileinfer/bridge/."
     )
