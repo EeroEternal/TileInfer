@@ -30,6 +30,7 @@ PACKAGE = ROOT / "tileinfer"
 ENGINE_FREE_PATHS: Tuple[str, ...] = (
     "serving",
     "attention",
+    "kernels",
     "contracts",
     "manifests",
     "resolve",
@@ -46,6 +47,24 @@ ENGINE_FREE_PATHS: Tuple[str, ...] = (
 
 FORBIDDEN_ANY_LEVEL = ("vllm", "vllm_ascend")
 FORBIDDEN_AT_MODULE_LEVEL = ("torch_npu",)
+
+#: Known violations, pinned to ``(path relative to tileinfer/, imported module)``.
+#:
+#: Both files contain the v2 GDN forward adapter (``torch.ops.vllm.qwen_gdn_attention_core``);
+#: they are not on the v3 request path and only legacy A/B code calls them.  Pinning the module
+#: keeps the guard honest: the line may move while the file is edited, but a *new* engine import
+#: in ``kernels/`` - including another module in these files - still fails.  They move to the
+#: research distribution in P2, after which this exception list must be empty.
+ENGINE_IMPORT_EXCEPTIONS: Tuple[Tuple[str, str], ...] = (
+    (
+        "kernels/gdn/proj_fusion.py",
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+    ),
+    (
+        "kernels/gdn/reorder.py",
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+    ),
+)
 
 
 def _iter_files() -> Iterable[pathlib.Path]:
@@ -97,14 +116,17 @@ def _matches(module: str, forbidden: str) -> bool:
 @pytest.mark.parametrize("path", list(_iter_files()), ids=lambda p: p.relative_to(ROOT).as_posix())
 def test_engine_free_layers_never_import_the_engine(path: pathlib.Path) -> None:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    relative = path.relative_to(PACKAGE).as_posix()
+    allowed = {module for where, module in ENGINE_IMPORT_EXCEPTIONS if where == relative}
     offenders = [
         f"{module} (line {line})"
         for module, line in _all_imports(tree)
         if any(_matches(module, forbidden) for forbidden in FORBIDDEN_ANY_LEVEL)
+        and not any(_matches(module, allow) for allow in allowed)
     ]
     assert not offenders, (
         f"{path.relative_to(ROOT)} imports engine code: {offenders}. "
-        "Move it into tileinfer/vllm/ or behind a Protocol."
+        "Move it into tileinfer/bridge/ or behind a Protocol."
     )
 
 

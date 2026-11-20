@@ -38,9 +38,12 @@ from ..providers.registry import (
     vendor_provider,
 )
 
-#: Global default providers.  Empty today, and empty is correct: candidates and out-of-tree
-#: providers are model-scoped and must not become defaults for unrelated declarations.
-TILEINFER_PROVIDERS: dict = {}
+#: Deprecated alias for :data:`tileinfer.providers.global_.GLOBAL_PROVIDERS`.
+#:
+#: It is the *same dict object*, not a copy: the registry is the single source of truth, and a
+#: bring-up tool that injects a temporary default here still changes what ``decide`` reads.
+#: New code should use ``providers.registry`` instead of importing this table.
+TILEINFER_PROVIDERS = GLOBAL_PROVIDERS
 
 
 def _candidates(capability: Capability, manifest: ModelManifest) -> List:
