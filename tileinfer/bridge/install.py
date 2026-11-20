@@ -6,22 +6,25 @@ start before any of our code can explain itself (``docs/integration.md`` §2).
 
 Order of operations, and why it is fixed:
 
-1. **Read the plan.**  ``TILEINFER_PLAN`` names a plan file.  If it is set but the file is
-   missing, nothing is injected and the vendor path runs exactly as it would without us
-   installed - a supported outcome, not an error.  If the variable is *unset*, a vendor-first
-   plan is computed here from the default declaration (``TILEINFER_MANIFEST``, default
-   ``qwen3_6``): a convenience for "installed but forgot the deploy step", and the reason the
-   config gate exists - that fallback cannot know which checkpoint ``vllm serve`` was given.
-2. **Version gate.**  The plan records the vLLM / vllm-ascend / Python versions it was
+1. **Arm autostart.**  vLLM calls this entry point with no arguments, so the model is not
+   known here.  ``autostart.arm()`` wraps ``EngineArgs.create_model_config`` so the decision
+   runs later, when ``--model`` has been parsed but ``ModelConfig`` does not exist yet.  It is
+   always armed, even in worker processes where it simply never fires.
+2. **Read an explicit plan.**  ``TILEINFER_PLAN`` names a plan file produced by
+   ``tileinfer plan build`` or by a parent process.  If it is set but missing, the vendor path
+   runs exactly as it would without us installed.  If it is unset, nothing is installed here:
+   there is no default declaration, because a guess here is how a plan for model A gets
+   applied to model B.
+3. **Version gate.**  The plan records the vLLM / vllm-ascend / Python versions it was
    computed against.  A mismatch means "do not inject": the usual symptom of injecting across
    versions is wrong numbers, not a traceback.
-3. **Configure counters.**  Before any table is swapped, so a failed seam is still visible.
-4. **Install the seams** named by the plan, each independently and idempotently.
+4. **Apply, once.**  Counters, model adapters and the plan's seams, idempotently; a required
+   adaptation that fails is a hard failure for that plan (``apply_plan`` returns ``False``).
 5. **Probe what actually took effect** and log one line.  We never infer "it must have
    worked" from a table write (``docs/integration.md`` §7).
 
-Red lines honoured here: no model config is read (the entry point is argument-free), no
-kernel is compiled, and no exception leaves this function.
+Red lines honoured here: no model config is read at plugin load (the entry point is
+argument-free), no kernel is compiled, and no exception leaves this function.
 """
 
 from __future__ import annotations
@@ -88,28 +91,23 @@ def _versions() -> Dict[str, str]:
 
 
 def _load_plan() -> tuple[Optional[Plan], Optional[str]]:
+    """An explicit plan, or ``(None, why)``.  Never guesses a declaration.
+
+    A missing file and an unset variable are both "no plan": the first is a deployment typo
+    worth a warning, the second is the normal autostart path.
+    """
     plan_path = os.environ.get(PLAN_ENV)
-    if plan_path:
-        if not os.path.exists(plan_path):
-            return None, f"{PLAN_ENV}={plan_path} does not exist"
-        return Plan.load(plan_path), plan_path
-
-    # No plan file: build the vendor-first plan from the declaration registry.  This keeps
-    # the "installed but forgot the deploy step" path working, and records that it happened.
-    from ..manifests import find_manifest
-    from ..resolve.decide import decide
-    from ..resolve.probe import probe
-
-    manifest = find_manifest(os.environ.get(MANIFEST_ENV, "qwen3_6"))
-    plan, _report = decide(manifest, probe(), policy="vendor_first")
-    return plan, "auto"
+    if not plan_path:
+        return None, "unset"
+    if not os.path.exists(plan_path):
+        return None, f"{PLAN_ENV}={plan_path} does not exist"
+    return Plan.load(plan_path), plan_path
 
 
-def _gate(plan: Plan, live: Dict[str, str]) -> Optional[str]:
+def _gate(plan: Plan, live: Dict[str, str], axes=None) -> Optional[str]:
     from .runtime_gate import check_plan
 
-    axes = None
-    if not os.environ.get("TILEINFER_BRIDGE_IGNORE_PARALLEL"):
+    if axes is None and not os.environ.get("TILEINFER_BRIDGE_IGNORE_PARALLEL"):
         try:
             from ..resolve.probe import probe
 
@@ -125,7 +123,11 @@ def _gate(plan: Plan, live: Dict[str, str]) -> Optional[str]:
 
 
 def install() -> bool:
-    """Apply the plan.  Safe to call many times and from many processes."""
+    """Apply an explicit plan, and always arm the model-aware autostart hook.
+
+    Safe to call many times and from many processes.  Arming happens even when no plan is
+    present yet: the plan is produced later, inside ``EngineArgs.create_model_config``.
+    """
     global _INSTALLED
     if os.environ.get(DISABLE_ENV, "1").strip().lower() in {"0", "false", "off", "no"}:
         _STATUS.update(installed=False, skipped=f"{DISABLE_ENV} disables the bridge")
@@ -137,85 +139,119 @@ def install() -> bool:
         try:
             live = _versions()
             _STATUS["versions"] = live
+
+            # Argument-free entry point: remember the hook that will see the model later.
+            from . import autostart
+
+            _STATUS["autostart"] = autostart.arm()
+
             plan, source = _load_plan()
             _STATUS["plan_source"] = source
             if plan is None:
                 _STATUS["skipped"] = source
-                logger.warning("TileInfer v3 bridge: no plan (%s); vendor path unchanged", source)
-                return False
-            _STATUS["plan_id"] = plan.plan_id
-            gate = _gate(plan, live)
-            if gate:
-                _STATUS["skipped"] = gate
-                logger.warning("TileInfer v3 bridge: %s; not injecting", gate)
-                return False
-
-            # One ordered adapter pipeline: config adapter -> model register_config ->
-            # register_models -> parser.  It must run before vLLM constructs ModelConfig,
-            # and the model_table seam later reuses the cached result.
-            from .model_adapters import ModelAdapters
-
-            adapters = ModelAdapters.from_plan(plan)
-            adapter_result = adapters.install()
-            _STATUS["model_adapters"] = adapter_result.as_dict()
-            if adapters.requested and not adapter_result.ok:
-                _STATUS["skipped"] = f"model adapters failed: {adapter_result.detail}"
-                logger.warning(
-                    "TileInfer v3 bridge: model adapters failed (%s); not injecting",
-                    adapter_result.detail,
+                logger.info(
+                    "TileInfer v3 bridge: no plan yet (%s); autostart %s",
+                    source,
+                    _STATUS["autostart"].get("detail"),
                 )
                 return False
-
-            metrics.COUNTERS.plan_id = plan.plan_id
-            instrumentation = plan.instrumentation or {}
-            metrics_path = os.environ.get(
-                "TILEINFER_METRICS_PATH", instrumentation.get("metrics_path")
-            )
-            metrics.configure(
-                metrics_path,
-                int(instrumentation.get("dump_every_decode_steps", 500)),
-            )
-
-            report = seams.install_all(plan)
-            _STATUS["seams"] = report["seams"]
-
-            # Operator installation is part of the ``impl_table`` seam and is driven by the
-            # plan.  There is deliberately no global v2 operator-install call here: the v2
-            # operator table is frozen and the v3 providers are installed only when selected.
-
-            # Diagnostic, off unless asked for: which implementation each op instance got.
-            audit_path = _audit_path()
-            if audit_path:
-                try:
-                    _STATUS["audit"] = seams.install_op_audit(audit_path)
-                except Exception as exc:  # never let a diagnostic break the install
-                    _STATUS["audit"] = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
-            # Critical seams (config gate, graph hook, attention selector, and a requested
-            # provider table) must all be in place; a partial install is reported as failure.
-            _STATUS["installed"] = bool(report["ok"])
-            _INSTALLED = bool(report["ok"])
-
-            ok = [s["name"] for s in report["seams"] if s["ok"]]
-            bad = [s for s in report["seams"] if not s["ok"]]
-            skipped = ",".join(f"{s['name']}:{s['detail']}" for s in bad) or "none"
-            message = (
-                f"TileInfer v3 bridge: {plan.summary()} | seams={','.join(ok) or 'none'} "
-                f"| skipped={skipped} | metrics={metrics_path}"
-            )
-            if audit_path:
-                message += f" | audit={audit_path}"
-            logger.info(message)
-            # A general plugin may run before vLLM installs its log handlers (the API server
-            # path does), so the logger record can be dropped.  One stderr line is the
-            # observability contract; it cannot raise and does not touch the request path.
-            print(f"[tileinfer] {message}", file=sys.stderr, flush=True)
-            return bool(report["ok"])
+            return apply_plan(plan, source=source, axes=_plan_axes())
         except Exception as exc:  # entry points must never raise: upstream catches imports only
             _STATUS["skipped"] = f"{type(exc).__name__}: {exc}"
             logger.exception("TileInfer v3 bridge failed to install; vendor path continues")
             if os.environ.get(STRICT_ENV):
                 raise
             return False
+
+
+def _plan_axes():
+    if os.environ.get("TILEINFER_BRIDGE_IGNORE_PARALLEL"):
+        return None
+    try:
+        from ..resolve.probe import probe
+
+        return probe().parallel_axes()
+    except Exception:
+        return None
+
+
+def apply_plan(plan: Plan, *, source: str, axes=None) -> bool:
+    """Install one fully-built plan.  Returns ``False`` when the plan must not be applied.
+
+    Callers that already require the adaptation (autostart, explicit deploy) treat ``False``
+    as a startup failure; ``install()`` reports it and lets the vendor path run.
+    """
+    global _INSTALLED
+    live = _STATUS.get("versions") or _versions()
+    _STATUS["versions"] = live
+    _STATUS["plan_source"] = source
+    _STATUS["plan_id"] = plan.plan_id
+    gate = _gate(plan, live, axes=axes)
+    if gate:
+        _STATUS["skipped"] = gate
+        logger.warning("TileInfer v3 bridge: %s; not injecting", gate)
+        return False
+
+    # One ordered adapter pipeline: config adapter -> model register_config ->
+    # register_models -> parser.  It must run before vLLM constructs ModelConfig,
+    # and the model_table seam later reuses the cached result.
+    from .model_adapters import ModelAdapters
+
+    adapters = ModelAdapters.from_plan(plan)
+    adapter_result = adapters.install()
+    _STATUS["model_adapters"] = adapter_result.as_dict()
+    if adapters.requested and not adapter_result.ok:
+        _STATUS["skipped"] = f"model adapters failed: {adapter_result.detail}"
+        logger.error(
+            "TileInfer v3 bridge: model adapters failed (%s); refusing partial install",
+            adapter_result.detail,
+        )
+        return False
+
+    metrics.COUNTERS.plan_id = plan.plan_id
+    instrumentation = plan.instrumentation or {}
+    metrics_path = os.environ.get(
+        "TILEINFER_METRICS_PATH", instrumentation.get("metrics_path")
+    )
+    metrics.configure(
+        metrics_path,
+        int(instrumentation.get("dump_every_decode_steps", 500)),
+    )
+
+    report = seams.install_all(plan)
+    _STATUS["seams"] = report["seams"]
+
+    # Operator installation is part of the ``impl_table`` seam and is driven by the
+    # plan.  There is deliberately no global v2 operator-install call here: the v2
+    # operator table is frozen and the v3 providers are installed only when selected.
+
+    # Diagnostic, off unless asked for: which implementation each op instance got.
+    audit_path = _audit_path()
+    if audit_path:
+        try:
+            _STATUS["audit"] = seams.install_op_audit(audit_path)
+        except Exception as exc:  # never let a diagnostic break the install
+            _STATUS["audit"] = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+    # Critical seams (config gate, graph hook, attention selector, and a requested
+    # provider table) must all be in place; a partial install is reported as failure.
+    _STATUS["installed"] = bool(report["ok"])
+    _INSTALLED = bool(report["ok"])
+
+    ok = [s["name"] for s in report["seams"] if s["ok"]]
+    bad = [s for s in report["seams"] if not s["ok"]]
+    skipped = ",".join(f"{s['name']}:{s['detail']}" for s in bad) or "none"
+    message = (
+        f"TileInfer v3 bridge: {plan.summary()} | seams={','.join(ok) or 'none'} "
+        f"| skipped={skipped} | metrics={metrics_path}"
+    )
+    if audit_path:
+        message += f" | audit={audit_path}"
+    logger.info(message)
+    # A general plugin may run before vLLM installs its log handlers (the API server
+    # path does), so the logger record can be dropped.  One stderr line is the
+    # observability contract; it cannot raise and does not touch the request path.
+    print(f"[tileinfer] {message}", file=sys.stderr, flush=True)
+    return bool(report["ok"])
 
 
 def uninstall() -> None:

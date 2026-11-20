@@ -58,23 +58,30 @@
 
 | 时机 | 能拿到什么 | 能不能做决策 |
 |---|---|---|
-| 命令行阶段（进程还没起） | 模型目录里的配置、本机能力 | ✅ 最好：能给人读的错误，能拒绝启动 |
-| 插件入口（进程启动） | 环境变量、命令行残留、本机能力 | ⚠️ 只能"读计划、准备换表" |
-| **模型加载前** | 完整模型配置 + 并行配置 + KV 预算 | ✅ **最后一次能安全改表的时机** |
+| 命令行阶段（进程还没起） | 模型目录里的配置、本机能力 | ✅ 可以：能给人读的错误，能拒绝启动（`tileinfer plan build`） |
+| 插件入口（无参） | 环境变量、本机能力 | ⚠️ 只能"装钩子、读显式计划" |
+| **`EngineArgs.create_model_config()`** | 模型路径 + 并行参数 + checkpoint 原始配置 | ✅ **默认决策点**，注册 config/model/parser 都还来得及 |
+| `create_engine_config()` 返回后 | 完整、归一化后的 `VllmConfig` | ✅ 只能复核并拒绝；改表已经晚了 |
 | 算子实例化时 | 类名与构造参数 | ❌ 太晚，只能做局部断言 |
 | 首次前向 | 真实形状 | ❌ 图可能已捕获 |
 
-默认分工是：**命令行阶段做决策 → 落成计划文件 → 入口读计划 → 模型加载前用真配置
-交叉校验 → 之后只做断言。**
+默认分工是：**`create_model_config` 里决策并注册 → 写出完整计划并导出 `TILEINFER_PLAN`
+→ `create_engine_config` 用最终配置复核 → 之后只做断言。** 显式计划（部署期
+`tileinfer plan build` 的产物）仍然支持：设置了 `TILEINFER_PLAN` 就沿用并复核，不再决策。
 
-但这是**取舍，不是物理限制**。两点必须说清：
+为什么把默认决策点从"命令行阶段"移到 `create_model_config`：
 
-1. 入口函数是无参的，所以"在插件入口里决策"确实拿不到模型配置——这是**入口位置**的限制，
-   不是 vLLM 的限制。`vllm serve <model>` 的模型路径就在 `EngineArgs.model` 里
-   （`reference/vllm-0.23/vllm__engine__arg_utils.py:415`），进程里拿得到。
-2. `create_engine_config()` 返回时，`vllm_config.model_config` 已经完整；在那里决策在技术上
-   完全可行（顺序上仍在模型构造之前，换表来得及），而且能消灭"计划给 A、serve 的是 B"。
-   我们默认不在那里决策，理由是审计、回滚和 CI 门——见 §5 的红线表。
+1. 入口函数是无参的，在插件入口里拿不到模型——这是**入口位置**的限制。但
+   `EngineArgs.model` 在 `__post_init__` 之后就有了（`reference/vllm-0.23/vllm__engine__arg_utils.py`），
+   `create_model_config` 是第一个"模型已知、`ModelConfig` 未建"的点：此时读
+   `config.json`、匹配声明、注册 config/model/parser 全都来得及。
+2. 这样能消灭"计划给 A、serve 的是 B"这一类错误：决策与启动参数来自同一个对象，
+   不再依赖部署脚本把两者对齐。代价只是每次启动多算一次纯函数（毫秒级）。
+3. 计划文件没有消失，只是默认由启动流程写出：它仍是可审计、可回滚、可进 CI 的产物；
+   `TILEINFER_PLAN` 显式指定时行为与以前完全一致。
+4. **不猜模型**：checkpoint 匹配不到任何声明就不注入、照常走厂商路径；匹配到且必需适配
+   无法满足才拒绝启动。依据见 `docs/architecture.md` §4 与
+   `docs/final-optimization-plan.md` §5。
 
 ---
 

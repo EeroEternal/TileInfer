@@ -126,20 +126,21 @@ def _check_versions(report: Report) -> None:
 
 def _check_plan(report: Report) -> Optional[Any]:
     from ..contracts.plan import Plan
-    from ..manifests import find_manifest
-    from ..resolve.decide import decide
-    from ..resolve.probe import probe
 
     path = os.environ.get("TILEINFER_PLAN")
     try:
         if path:
             plan = Plan.load(path)
-            source = path
-        else:
-            plan, _ = decide(find_manifest(os.environ.get("TILEINFER_MANIFEST", "qwen3_6")), probe())
-            source = "auto (TILEINFER_PLAN unset)"
-        report.add("plan", PASS, f"{plan.summary()} [{source}]")
-        return plan
+            report.add("plan", PASS, f"{plan.summary()} [{path}]")
+            return plan
+        # No plan on purpose: the plugin entry point cannot see ``--model``, so the honest
+        # answer is "decided at startup", not a plan for a guessed declaration.
+        report.add(
+            "plan",
+            SKIP,
+            "TILEINFER_PLAN unset; the plan is decided at EngineArgs.create_model_config",
+        )
+        return None
     except Exception as exc:
         report.add("plan", FAIL, f"{type(exc).__name__}: {exc}")
         return None

@@ -19,12 +19,15 @@ MANIFESTS: Dict[str, ModelManifest] = {
     QWEN3_6.manifest_id: QWEN3_6,
     QWEN3_6.arch: QWEN3_6,
     QWEN3_6.name: QWEN3_6,
+    QWEN3_6.model_type: QWEN3_6,
     LFM3_1_7.manifest_id: LFM3_1_7,
     LFM3_1_7.arch: LFM3_1_7,
     LFM3_1_7.name: LFM3_1_7,
+    LFM3_1_7.model_type: LFM3_1_7,
     MUSE_GLIMMER.manifest_id: MUSE_GLIMMER,
     MUSE_GLIMMER.arch: MUSE_GLIMMER,
     MUSE_GLIMMER.name: MUSE_GLIMMER,
+    MUSE_GLIMMER.model_type: MUSE_GLIMMER,
 }
 
 

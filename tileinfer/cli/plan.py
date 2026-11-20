@@ -4,37 +4,27 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
-from typing import Any, Dict, Optional
+from typing import Optional
 
 from ..contracts.plan import Plan
-from ..manifests import find_manifest
+from ..manifests import MANIFESTS, manifest_for_checkpoint
 from ..resolve.decide import POLICIES, decide
 from ..resolve.probe import probe
 
 
-def _read_config(model_path: str) -> Dict[str, Any]:
-    config_path = os.path.join(model_path, "config.json")
-    with open(config_path, encoding="utf-8") as fh:
-        return json.load(fh)
-
-
-def manifest_key_from_config(config: Dict[str, Any]) -> str:
-    """Pick the declaration key from the checkpoint config (arch, then model_type)."""
-    architectures = config.get("architectures") or []
-    if architectures:
-        return str(architectures[0])
-    text = config.get("text_config") or {}
-    if text.get("model_type"):
-        return str(text["model_type"])
-    return str(config.get("model_type", ""))
-
-
 def build(args: argparse.Namespace) -> int:
-    config = _read_config(args.model)
-    key = args.manifest_id or manifest_key_from_config(config)
-    manifest = find_manifest(key)
+    try:
+        manifest, _config = manifest_for_checkpoint(args.model, args.manifest_id)
+    except KeyError as exc:
+        print(f"unknown manifest: {exc}", file=sys.stderr)
+        return 2
+    if manifest is None:
+        print(
+            f"no declaration matches {args.model!r}; known keys: {sorted(MANIFESTS)}",
+            file=sys.stderr,
+        )
+        return 2
     env = probe(
         tp_size=args.tp,
         ep_size=args.ep,

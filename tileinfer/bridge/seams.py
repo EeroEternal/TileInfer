@@ -194,6 +194,21 @@ def install_config_gate(plan: Any) -> SeamResult:
                 f"{plan.model.arch!r} ({plan.model.name}), live checkpoint declares {archs!r}; "
                 "rebuild the plan with `tileinfer plan build --model <path>`"
             )
+        # The plan records the sharding it was computed for.  A provider declared
+        # single-card must not receive locally sharded tensors: the failure mode is wrong
+        # numbers, not an exception.  This check runs in every process that normalises a
+        # VllmConfig (API server, EngineCore, workers), which is what makes an inherited
+        # plan safe rather than merely present.
+        from ..contracts.capabilities import parallel_supports
+        from .autostart import parallel_axes_from_vllm_config
+
+        axes = parallel_axes_from_vllm_config(vllm_config)
+        if not parallel_supports(plan.parallel, axes):
+            raise RuntimeError(
+                "TileInfer plan/parallel mismatch: plan is for "
+                f"{list(plan.parallel)}, live config is {list(axes)}; rebuild the plan or "
+                "change the parallel arguments"
+            )
         return original(cls, vllm_config)
 
     NPUPlatform.check_and_update_config = classmethod(check_and_update_config)

@@ -11,6 +11,8 @@ entry point called by vLLM's general-plugin loader.
 
 from __future__ import annotations
 
-from .install import install, status, uninstall
-
-__all__ = ["install", "status", "uninstall"]
+# The entry point is deliberately **not** re-exported here: binding a function named
+# ``install`` on the package hides the submodule of the same name, so
+# ``import tileinfer.bridge.install`` would return the function instead of the module.
+# Import what you need explicitly: ``from tileinfer.bridge.install import install``.
+__all__: list = []

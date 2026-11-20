@@ -6,6 +6,12 @@ decision layer.  The declaration says what the model needs; it never says who pr
 
 from __future__ import annotations
 
+from .checkpoint import (
+    identity_keys,
+    manifest_for_checkpoint,
+    manifest_for_config,
+    read_checkpoint_config,
+)
 from .lfm3_1_7 import LAYER_TYPES as LFM3_LAYER_TYPES
 from .lfm3_1_7 import LFM3_1_7
 from .qwen3_6 import LAYER_TYPES, QWEN3_6
@@ -18,4 +24,8 @@ __all__ = [
     "LAYER_TYPES",
     "LFM3_LAYER_TYPES",
     "find_manifest",
+    "identity_keys",
+    "manifest_for_checkpoint",
+    "manifest_for_config",
+    "read_checkpoint_config",
 ]
