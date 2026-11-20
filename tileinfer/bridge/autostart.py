@@ -149,6 +149,7 @@ def activate(
     ep: int = 1,
     dp: int = 1,
     pp: int = 1,
+    engine_args: Any = None,
 ) -> Optional[Plan]:
     """Decide for ``model`` and register whatever the plan requires, before ModelConfig.
 
@@ -185,6 +186,14 @@ def activate(
             plan.plan_id,
         )
         return plan
+
+    if engine_args is not None:
+        reason = unsupported_startup_reason(engine_args)
+        if reason:
+            raise RuntimeError(
+                f"TileInfer: {manifest.name} needs a TileInfer adaptation, but this startup "
+                f"mode is not supported: {reason}"
+            )
 
     path = _write_and_export(plan)
     from .install import apply_plan
@@ -284,7 +293,11 @@ def arm() -> Dict[str, Any]:
         if plan is not None:
             _verify_checkpoint_matches_plan(getattr(self, "model", ""), plan)
         else:
-            activate(getattr(self, "model", ""), **parallel_sizes_from_engine_args(self))
+            activate(
+                getattr(self, "model", ""),
+                engine_args=self,
+                **parallel_sizes_from_engine_args(self),
+            )
         return original_model(self)
 
     def create_engine_config(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -300,6 +313,30 @@ def arm() -> Dict[str, Any]:
         _ARMED = True
     logger.info("TileInfer: autostart armed on EngineArgs.create_model_config")
     return {"armed": True, "detail": "wrapped EngineArgs"}
+
+
+def unsupported_startup_reason(engine_args: Any) -> str:
+    """A start-up mode this layer cannot own, or ``""``.
+
+    Rejecting is limited to Ray actors and an independent draft model: Ray does not inherit
+    ``TILEINFER_PLAN`` into its actors, so a required adaptation would silently miss the
+    processes that run the model; a draft is a second checkpoint and this layer decides for
+    one model per process.  Direct ``VllmConfig`` construction has no ``EngineArgs`` hook at
+    all - it is documented as out of scope rather than silently half-supported.
+    """
+    backend = str(getattr(engine_args, "distributed_executor_backend", "") or "").lower()
+    if backend == "ray":
+        return (
+            "Ray backend does not propagate TILEINFER_PLAN into actors, so a required "
+            "adaptation would be missing where the model actually runs; use a local "
+            "executor or an explicit TILEINFER_PLAN per actor once that is supported"
+        )
+    if getattr(engine_args, "speculative_config", None):
+        return (
+            "speculative decoding with a draft model needs a second decision; this layer "
+            "decides for one checkpoint per process"
+        )
+    return ""
 
 
 def _verify_checkpoint_matches_plan(model: str, plan: Plan) -> None:
@@ -330,6 +367,7 @@ __all__ = [
     "plan_for_checkpoint",
     "plan_path",
     "requires_layer",
+    "unsupported_startup_reason",
     "reset",
     "verify_final_config",
 ]

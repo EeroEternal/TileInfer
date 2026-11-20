@@ -145,6 +145,32 @@ def test_vendor_only_plan_installs_nothing(tmp_path, vendor_env, monkeypatch):
     assert autostart.PLAN_ENV not in __import__("os").environ
 
 
+def test_unsupported_startup_modes_are_rejected_when_adaptation_is_needed(
+    tmp_path, vendor_env, monkeypatch
+):
+    _spy_apply(monkeypatch)
+    model = _checkpoint(tmp_path, MUSE_GLIMMER.arch)
+    for args in (
+        types.SimpleNamespace(distributed_executor_backend="ray", speculative_config=None),
+        types.SimpleNamespace(distributed_executor_backend=None, speculative_config={"method": "ngram"}),
+    ):
+        with pytest.raises(RuntimeError, match="startup mode is not supported"):
+            autostart.activate(model, engine_args=args)
+        assert autostart.active_plan() is None or not list(
+            tmp_path.glob("tileinfer-plan-*.json")
+        )
+        autostart.reset()
+
+
+def test_unsupported_startup_modes_do_not_reject_the_vendor_path(tmp_path, vendor_env, monkeypatch):
+    calls = _spy_apply(monkeypatch)
+    model = _checkpoint(tmp_path, QWEN3_6.arch)
+    args = types.SimpleNamespace(distributed_executor_backend="ray", speculative_config=None)
+    plan = autostart.activate(model, engine_args=args)
+    assert plan is not None and not autostart.requires_layer(plan)
+    assert calls == []
+
+
 def test_verify_final_config_rejects_a_different_arch(tmp_path, vendor_env, monkeypatch):
     _spy_apply(monkeypatch)
     autostart.activate(_checkpoint(tmp_path, MUSE_GLIMMER.arch))
