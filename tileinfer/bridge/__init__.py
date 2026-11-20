@@ -1,4 +1,4 @@
-"""L5 - the selective interception layer; the only package allowed to import upstream.
+"""The selective interception layer; the only package allowed to import upstream.
 
 It does exactly two jobs: **choose** an implementation from the plan, and **fill** the small
 number of gaps the vendor platform does not cover.  It does not own the platform, the worker,

@@ -370,7 +370,7 @@ def install_all(plan: Any) -> Dict[str, Any]:
     report["seams"] = [r.as_dict() for r in results]
     critical = {"config_gate", "graph_hook", "attn_select", "impl_table"}
     if "model_table" in access:
-        # A requested model registration is load-bearing: a route-O model that cannot be
+        # A requested model registration is load-bearing: an out-of-tree model that cannot be
         # registered must fail the install, not fall back to a vendor architecture.
         critical.add("model_table")
     report["ok"] = all(r.ok for r in results if r.name in critical)

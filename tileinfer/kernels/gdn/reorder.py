@@ -8,7 +8,7 @@
 
 * ``mixed_qkv = fused[:, :2*dk+dv]`` 直接即上游 cat 结果;
 * ``z`` 为末维纯拆分 view(E101 同 legality);``b``/``a`` 为行连续切片;
-* 权重行重排=输出列纯置换,GEMM 每列同 K 序点积 → 逐位等价(CPU 契约验证;
+* 权重行重排=输出列纯置换,GEMM 每列同 K 序点积 → 逐位等价(CPU 一致性验证;
   设备上不同 N 的 MatMulV3 tiling 差异由 TOL 断言覆盖,与 H32 同口径)。
 
 本文件为纯新增路径,不触碰 H32 在役代码;接线(独立 opt-in token)留待 H32

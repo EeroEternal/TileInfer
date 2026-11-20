@@ -1,4 +1,4 @@
-"""``tileinfer.bridge.models.lfm3`` — route-O registration for LFM3.
+"""``tileinfer.bridge.models.lfm3`` — out-of-tree registration for LFM3.
 
 LFM3 has no upstream vLLM architecture, so the declaration names this module as its
 ``model_impl``.  The bridge calls two actors before vLLM reads the checkpoint config:

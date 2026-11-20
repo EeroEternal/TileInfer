@@ -7,7 +7,7 @@ vLLM-Ascend 的 ``unified_apply_mlp`` 输入是 compact 布局(hidden_states 按
 scatter)在设备上零主机同步地完成重建,全部形状静态(``rows_static``/``em_static``
 上界),图模式安全。
 
-关键语义(与内核契约逐条对齐):
+关键语义(与内核接口约定逐条对齐):
 - ``slot_pos[i]``:compact 行 i 在 slot 布局中的目标行;``X_slot[slot_pos] = X`` 写入,
   pad 行不清零——GEMM 按行独立,pad 行只污染自身输出行,而输出只 gather ``slot_pos``
   有效行,残留垃圾不传播;

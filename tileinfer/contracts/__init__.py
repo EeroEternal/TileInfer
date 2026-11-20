@@ -1,4 +1,4 @@
-"""L3 - the capability contracts.
+"""Capability contracts and the shared data types.
 
 This package is the *interface* between the decision layer (L2) and the implementation
 providers (L4).  It is deliberately free of vLLM, torch_npu and any concrete kernel: it can

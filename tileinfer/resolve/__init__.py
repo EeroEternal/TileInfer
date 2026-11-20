@@ -1,4 +1,4 @@
-"""L2 - capability detection and the pure decision (declaration -> plan + gap report).
+"""Capability detection and the pure decision (declaration -> plan + gap report).
 
 Nothing here imports an implementation or the engine.  That property is what lets a new
 model's cost be computed on a CPU laptop before anyone books a device window.

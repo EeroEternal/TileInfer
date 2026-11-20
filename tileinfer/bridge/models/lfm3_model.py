@@ -1,4 +1,4 @@
-"""vLLM model implementation for LFM3 (route O).
+"""vLLM model implementation for LFM3 (out-of-tree model).
 
 LFM3 has no upstream vLLM class and its HF remote code is not compatible with vLLM's
 attention layout.  This module provides the model structure against vLLM's layer primitives:

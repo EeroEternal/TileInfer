@@ -1,6 +1,6 @@
 """Declarative checkpoint -> vLLM parameter mapping (bridge layer).
 
-Every route-O model repeats the same four operations: rename a substring, merge a fused
+Every out-of-tree model repeats the same four operations: rename a substring, merge a fused
 parameter from several checkpoint tensors, skip prefixes the model does not use (vision,
 MTP), and remap expert indices.  This module makes those operations data, so a model payload
 declares a :class:`WeightMapSpec` and calls :func:`load_weights` instead of hand-writing the

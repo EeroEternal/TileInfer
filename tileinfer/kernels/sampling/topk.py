@@ -12,7 +12,7 @@
 后 ``logits < cutoff``,同样保留并列项,语义一致(当 logits 为 bf16 可表示值、无 penalties/
 temperature 引入的额外 fp32 尾数时完全一致)。
 
-回退契约:``apply_top_k_top_p`` 在**包络外**或**硬约束不满足**时返回 ``None``,由集成层
+回退约定:``apply_top_k_top_p`` 在**包络外**或**硬约束不满足**时返回 ``None``,由集成层
 (legacy 适配器,见 ``legacy/``)交还原生实现——保证小 batch / top-p 场景零额外开销。
 """
 

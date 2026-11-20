@@ -3,7 +3,7 @@
 原理:生产内核的权重加载 ``T.copy(GM→L1)`` 被 tilelang 代码gen硬编码为 nd2nz 转换
 (~50GB/s/核,E36,自研内核 0.813-0.842x 的根因)。本模块用 raw ``call_extern`` 发射
 CANN c_api 的免转换 ``asc_copy_gm2l1_align``,直接平载主机侧预打包的 compact-NZ 权重
-(pack 契约见 :mod:`tileinfer.kernels.moe.prenz`;L1 物理序=compact-NZ 字节级等价)。
+(pack 约定见 :mod:`tileinfer.kernels.moe.prenz`;L1 物理序=compact-NZ 字节级等价)。
 
 - 内核几何与生产 :func:`moe_gate_up_swiglu` / :func:`moe_down` 完全一致(固化 spec:
   gate_up BN=256/BK=128、down BN=64/BK=512),仅权重加载路径不同;
@@ -18,7 +18,7 @@ H30 同步纪律(E83):raw ``call_extern`` 对 tilelang 调度器依赖分析不�
 ``ascend_pipe_barrier("PIPE_MTE1")``(防下轮迭代 align 覆盖 w_l1 的 WAR)冗余守卫。
 barrier 属 opaque op,与 align 同组 FIFO 保序;用户 set/wait flag 会被调度器重排,不可用。
 
-权重布局契约(H27/E76 实测修正):
+权重布局约定(H27/E76 实测修正):
 - nd2nz 写入 L1 的真实物理序 = **转置连续序**(物理槽 i ← 语义 (c=i//K, k=i%K);由
   h27_l1_layout_probe.py GEMM 单 hot 反推 32768/32768 确证),E70 的 compact-NZ 静态
   反推被推翻;

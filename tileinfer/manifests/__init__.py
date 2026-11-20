@@ -1,4 +1,4 @@
-"""L1 - one declaration per model.
+"""One declaration per model.
 
 Adding a model is adding a module here and one registry line; it is never a change to the
 decision layer.  The declaration says what the model needs; it never says who provides it.

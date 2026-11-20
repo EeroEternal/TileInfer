@@ -4,7 +4,7 @@ Facts are copied from the checkpoint's ``config.json`` (24 layers: 13 gated shor
 convolutions, 5 sliding-attention layers and 6 full-attention layers; 16 Q / 4 KV heads at
 head_dim 128; short-conv window 7 and sliding window 256; two RoPE parameter sets, full
 attention theta 1e6 with partial rotary 0.5 and sliding attention theta 1e4).  The model has
-no usable upstream vLLM implementation, so the declaration names the route-O model class.
+no usable upstream vLLM implementation, so the declaration names the out-of-tree model class.
 """
 
 from __future__ import annotations

@@ -8,7 +8,7 @@ BACKLOG M-GDN 9c / H10(E22 立项取证):在役 chunk 链四核 triton 中,solve
     w  = M @ (k·beta·exp(g))  # bf16 cube,fp32 累加
     u  = M @ (v·beta)
 
-数值契约:基线 solve_tril 输出本就是 bf16(output_dtype=k.dtype),recompute 再转
+数值约定:基线 solve_tril 输出本就是 bf16(output_dtype=k.dtype),recompute 再转
 fp32 点积;本内核 M 以 fp32 计算(reducer 求和)、喂 cube 前转 bf16 —— 同一舍入量级,
 w/u 对 fp64 oracle TOL 3e-2(同现有内核)。三角形保证有效行输出只依赖有效行/列
 (kkt 补齐列本就为 0),尾块无效行不影响有效输出;存储走 trash 行(w/u 多分配一行,

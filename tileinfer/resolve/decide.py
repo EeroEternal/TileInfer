@@ -38,8 +38,9 @@ from ..providers.registry import (
     vendor_provider,
 )
 
-#: Compatibility alias.  Tests and bring-up tools may add a temporary default to this dict.
-TILEINFER_PROVIDERS = GLOBAL_PROVIDERS
+#: Global default providers.  Empty today, and empty is correct: candidates and out-of-tree
+#: providers are model-scoped and must not become defaults for unrelated declarations.
+TILEINFER_PROVIDERS: dict = {}
 
 
 def _candidates(capability: Capability, manifest: ModelManifest) -> List:
@@ -289,7 +290,7 @@ def decide(
         )
     servable = not any(g.required for g in gaps)
 
-    # Route O: the declaration names the module that owns the missing upstream model.
+    # Out-of-tree model: the declaration names the module that owns the missing upstream model.
     # It is a plan field, not a capability row: the capability rows still answer "who owns
     # each operator/layer".  The model_table seam registers it before vLLM reads the config.
     access = ["plugin_entry", "attn_select", "method_wrap", "graph_hook"]

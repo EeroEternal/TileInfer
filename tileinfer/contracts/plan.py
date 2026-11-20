@@ -45,7 +45,7 @@ PLAN_MECHANISMS = {
 ACCESS_POINTS: Dict[str, str] = {
     "plugin_entry": "vllm.general_plugins entry point that calls the bridge installer",
     "impl_table": "implementation replacement table (operator/layer dispatch)",
-    "model_table": "model replacement table (route O)",
+    "model_table": "model replacement table (out-of-tree model)",
     "attn_select": "attention backend selection (wrap the platform hook)",
     "method_wrap": "method wrapping for ordinary functions/methods",
     "graph_hook": "capture-time hook: bucket check before, fallback count after",

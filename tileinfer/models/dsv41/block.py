@@ -1289,7 +1289,7 @@ def transformer_forward(
     if capture is not None:
         capture["h"] = h.detach()
         # 投机解码验证需要"全部位置的 hidden"（一次前向吃 k 个候选、逐位置取 argmax）。
-        # 走 capture 旁路，不改 (logits, extras) 的返回契约，现有调用点全部不受影响。
+        # 走 capture 旁路，不改 (logits, extras) 的返回约定，现有调用点全部不受影响。
         capture["h_all"] = h.detach()
     logits = None if skip_logits else logits_from_hidden(model, h)
     extras = {}

@@ -1,4 +1,4 @@
-"""Weight handling (route O model supply, mmap/offload).
+"""Weight handling (out-of-tree model supply, mmap/offload).
 
 Empty in M1.  Qwen3.6 loads through vllm-ascend's own loader; nothing here is on the request
 path or the startup path yet.
