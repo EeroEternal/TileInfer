@@ -148,8 +148,9 @@ compat hook、seam 都返回 `InstallResult(ok/installed/skipped/failed/detail)`
   或 vllm-ascend 的安装代码放 `tileinfer/bridge/`（L5）。
 - 新模型必须有 `ModelManifest`（不是 v2 的 `ModelProfile`）；不能靠"默认声明 + 改一个
   family"跑起来。模型相关事实写 manifest，算子到 vLLM 名字的绑定写 bridge 的显式表。
-- 计划是唯一安装依据：`Plan.servable=false` 时默认拒绝安装非厂商 provider；只有显式
-  `TILEINFER_ALLOW_UNSERVABLE=1` 的 bring-up 运行可以覆盖，且必须打日志、不能进产品路径。
+- 计划是唯一安装依据：`Plan.servable=false` 时拒绝安装非厂商 provider，且**没有环境变量
+  后门**（环境变量会被子进程和同机其他任务继承，无法只作用于一次 bring-up）。内部
+  bring-up 只能在自己的进程里显式调用 `impl_table.install(plan, allow_unservable=True)`。
 - 新增 v3 路径必须带一条"没有 v2 import"的测试；review 看到 `legacy/v2/` 业务改动或
   重新引入 `tileinfer.vllm` 应直接拒绝。
 
@@ -157,7 +158,7 @@ compat hook、seam 都返回 `InstallResult(ok/installed/skipped/failed/detail)`
 
 | 声明 | 用途 | 没有基线时怎么填 |
 |---|---|---|
-| 覆盖范围（形状符号、精度、头部维度等） | 决策层**目前只用 `mixer` 键**做匹配（GDN vs Mamba2）；`head_dim`/`dtype` 等键是证据元数据，不参与路由 | 同左 |
+| 覆盖范围（形状符号、精度、头部维度等） | 决策层只用 `mixer`/`model_type` 两个路由键（GDN vs Mamba2、模型限定）；其余键是证据元数据，不参与路由。键名是**闭集**：`COVER_KEYS` 之外的键在 ProviderSpec 构造时直接报错 | 同左 |
 | 能否上图 | 不能上图的能力不能进稳态默认路径 | 同左 |
 | 并行度（支持哪些切分） | 现在只有单卡，但字段要留 | 同左 |
 | 证据编号 | **没有证据不许进默认路径**；有基线时证据里带同一窗口的比值 | 绝对数 + 与参考实现逐位/容差一致的记录 |

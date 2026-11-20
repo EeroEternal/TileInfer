@@ -184,6 +184,16 @@ class InstallAction:
         return {"kind": self.kind, "actor": self.actor, "hook": self.hook}
 
 
+#: Closed vocabulary for ``ProviderSpec.covers``.  ``ROUTING_COVER_KEYS`` are interpreted by
+#: the decision; the rest are evidence metadata that the decision deliberately ignores.  Any
+#: key outside this set is a typo, and a typo here is dangerous: an unrecognised key silently
+#: stops constraining a provider, so a Mamba2 declaration could select a GDN provider.
+ROUTING_COVER_KEYS = frozenset({"mixer", "model_type"})
+COVER_KEYS = ROUTING_COVER_KEYS | frozenset(
+    {"kernel", "dtype", "layout", "activation", "is_act_and_mul"}
+)
+
+
 @dataclass(frozen=True)
 class ProviderSpec:
     """A provider's declaration (L4).  Five fields are mandatory by project rule.
@@ -237,7 +247,19 @@ class ProviderSpec:
     #: Machine-readable evidence maturity, independent of the free-form ``evidence`` path.
     evidence_level: str = "declared"
 
+    def __post_init__(self) -> None:
+        # A provider declaration is static data.  Validate at construction so a typo fails
+        # when the module is imported, not the first time a decision happens to touch it
+        # (``validate`` was previously only called by hand, i.e. never - see status doc).
+        self.validate()
+
     def validate(self) -> None:
+        unknown_covers = sorted(set(self.covers) - COVER_KEYS)
+        if unknown_covers:
+            raise ValueError(
+                f"provider {self.name!r} uses unknown cover keys {unknown_covers}; "
+                f"allowed: {sorted(COVER_KEYS)} (routing: {sorted(ROUTING_COVER_KEYS)})"
+            )
         if not self.name or not self.impl:
             raise ValueError("a provider needs a name and an importable implementation path")
         if self.source not in {"vendor", "tileinfer", "vendored", "reference"}:

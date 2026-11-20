@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-import os
 from typing import Any, Callable, Dict, List, Sequence
 
 from .results import InstallResult
@@ -122,7 +121,7 @@ def _install_mamba2_ascend_spec_metadata(report: ImplReport) -> None:
         report.failed["mamba2:ascend_spec_metadata"] = f"{type(exc).__name__}: {exc}"
 
 
-def install(plan: Any) -> ImplReport:
+def install(plan: Any, *, allow_unservable: bool = False) -> ImplReport:
     """Install the plan's non-vendor providers through the v3 ``impl_table`` seam.
 
     Rules, all fail-closed:
@@ -143,24 +142,22 @@ def install(plan: Any) -> ImplReport:
             f"plan has {list(plan.access_points)!r}"
         )
         return report
-    if not bool(getattr(plan, "servable", True)):
-        # The decision already called this model unservable.  An explicit bring-up run may
-        # override it, but the default must fail closed rather than install a candidate.
-        if os.environ.get("TILEINFER_ALLOW_UNSERVABLE", "").strip().lower() not in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
-            report.ok = False
-            report.failed["plan"] = (
-                "plan.servable=false; refusing non-vendor provider install "
-                "(set TILEINFER_ALLOW_UNSERVABLE=1 only for a labelled bring-up run)"
-            )
-            return report
+    if not bool(getattr(plan, "servable", True)) and not allow_unservable:
+        # The decision already called this model unservable.  There is deliberately no
+        # environment override: an env var is inherited by every child process and by any
+        # unrelated job on the host, so it cannot be "only for one bring-up run".  An
+        # internal tool that really wants a labelled bring-up calls this function with
+        # ``allow_unservable=True`` in its own process.
+        report.ok = False
+        report.failed["plan"] = (
+            "plan.servable=false; refusing non-vendor provider install "
+            "(internal bring-up may pass allow_unservable=True explicitly)"
+        )
+        return report
+    if allow_unservable:
         logger.warning(
             "TileInfer impl_table: installing a non-vendor provider for an unservable plan "
-            "because TILEINFER_ALLOW_UNSERVABLE is set"
+            "on an explicit internal bring-up call"
         )
 
     seen: set[str] = set()

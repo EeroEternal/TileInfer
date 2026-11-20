@@ -82,16 +82,16 @@ def test_manifest_validation_rejects_a_layer_count_mismatch() -> None:
 
 
 def test_provider_needs_evidence_for_a_measured_ratio() -> None:
-    spec = ProviderSpec(
-        capability=Capability.MOE_ROUTED,
-        name="x",
-        impl="x.y",
-        source="tileinfer",
-        graphable=True,
-        measured_ratio=1.2,
-    )
+    # Validation runs at construction: a bad declaration fails when the module is imported.
     with pytest.raises(ValueError):
-        spec.validate()
+        ProviderSpec(
+            capability=Capability.MOE_ROUTED,
+            name="x",
+            impl="x.y",
+            source="tileinfer",
+            graphable=True,
+            measured_ratio=1.2,
+        )
     spec2 = ProviderSpec(
         capability=Capability.MOE_ROUTED,
         name="x",
@@ -108,15 +108,14 @@ def test_provider_needs_evidence_even_without_a_ratio() -> None:
     # No vendor arm means no ratio to divide by, but evidence is still mandatory: absolute
     # numbers plus the reference-implementation agreement (docs/extending.md §3.0,
     # docs/acceptance.md §2.1).  A provider without evidence is a candidate, not a default.
-    bare = ProviderSpec(
-        capability=Capability.ATTENTION_LINEAR,
-        name="x",
-        impl="x.y",
-        source="tileinfer",
-        graphable=True,
-    )
     with pytest.raises(ValueError):
-        bare.validate()
+        ProviderSpec(
+            capability=Capability.ATTENTION_LINEAR,
+            name="x",
+            impl="x.y",
+            source="tileinfer",
+            graphable=True,
+        )
     documented = ProviderSpec(
         capability=Capability.ATTENTION_LINEAR,
         name="x",

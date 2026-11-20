@@ -72,8 +72,9 @@ def _covers(provider, manifest: ModelManifest) -> bool:
 
     `state.linear` is shared by GDN and Mamba2.  Without this check a vendor GDN
     provider is selected for a Mamba2 declaration just because both spell the same
-    capability.  Unknown cover keys are ignored here; they are evidence metadata, not
-    routing keys.
+    capability.  Only ``ROUTING_COVER_KEYS`` are interpreted here; every other allowed key
+    is evidence metadata.  Keys outside ``COVER_KEYS`` are rejected when the provider is
+    validated, because an ignored typo silently widens the match.
     """
     if provider is None:
         return True
