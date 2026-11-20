@@ -269,6 +269,33 @@ def test_engine_free_layers_import_in_a_clean_subprocess(tmp_path: pathlib.Path)
     assert "clean" in proc.stdout
 
 
+def test_muse_registration_does_not_import_the_engine(tmp_path: pathlib.Path) -> None:
+    """Registering the config shim runs before ModelConfig exists: no vLLM required."""
+    code = (
+        "import sys\n"
+        "from tileinfer.bridge.models import muse_glimmer as m\n"
+        "m.register_config()\n"
+        "assert 'vllm' not in sys.modules\n"
+        "assert m.MuseGlimmerHFConfig.model_type == 'muse_glimmer'\n"
+        "print('light')\n"
+    )
+    env = {
+        "PYTHONPATH": str(ROOT),
+        "PATH": "/usr/bin:/bin",
+        "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "light" in proc.stdout
+
+
 # ---------------------------------------------------------------------------------------
 # The first vendor-absent declaration (MuseGlimmer): sliding layers, model injection
 # ---------------------------------------------------------------------------------------

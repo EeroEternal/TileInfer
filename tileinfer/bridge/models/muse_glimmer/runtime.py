@@ -47,7 +47,6 @@ from typing import Any, ClassVar, Dict, Literal
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
@@ -89,57 +88,10 @@ from vllm.sequence import IntermediateTensors
 
 logger = init_logger(__name__)
 
-MODEL_TYPE = "muse_glimmer"
-MODEL_ARCH = "MuseGlimmerForConditionalGeneration"
-__all__ = ["MuseGlimmerHFConfig", "MODEL_ARCH", "MODEL_TYPE", "register_models"]
+from .config import _text_config
 
+__all__ = ["MuseGlimmerForConditionalGeneration"]
 
-def _text_config(config):
-    """MuseGlimmer checkpoints may nest the text config under ``text_config``
-    (multimodal ``MuseGlimmerConfig``) or expose it directly
-    (``MuseGlimmerTextConfig``)."""
-    return getattr(config, "text_config", config)
-
-
-# =============================================================================================
-# Config shim: teach transformers.AutoConfig the checkpoint's model_type
-# =============================================================================================
-
-
-class MuseGlimmerHFConfig(PretrainedConfig):
-    """Carries the checkpoint's keys verbatim, turning the nested blocks into configs.
-
-    ``config.json`` declares ``model_type: muse_glimmer`` with ``text_config`` and
-    ``vision_config`` blocks plus ``image_token_id`` / ``video_token_id``.  ``PretrainedConfig``
-    would store the blocks as plain dicts and vLLM's ``get_text_config()`` then fails with
-    "does not have `num_attention_heads`" — so the sub-blocks are promoted to config objects,
-    which is what transformers does for real checkpoints.
-    """
-
-    model_type = MODEL_TYPE
-
-    def __init__(self, **kwargs: Any) -> None:
-        # Phase-1 scope: only ``text_config`` is promoted.  The vision block is left as a
-        # raw dict because transformers 5.5.4's strict dataclass validation rejects its
-        # layer_types (``window_attention``, a Muse-only value) while building a plain
-        # ``PretrainedConfig``; the text-only model never reads ``vision_config``.
-        # Phase 2 (vision) must provide a proper vision config class instead.
-        sub = kwargs.get("text_config")
-        if isinstance(sub, dict):
-            kwargs["text_config"] = PretrainedConfig(**sub)
-        kwargs.setdefault("architectures", [MODEL_ARCH])
-        super().__init__(**kwargs)
-
-
-def register_config() -> Dict[str, str]:
-    """Idempotently teach ``AutoConfig`` the ``muse_glimmer`` name."""
-    from transformers import AutoConfig
-
-    existing = getattr(AutoConfig, "_mapping", {}).get(MODEL_TYPE)
-    if existing is MuseGlimmerHFConfig:
-        return {"config": "already registered", "model_type": MODEL_TYPE}
-    AutoConfig.register(MODEL_TYPE, MuseGlimmerHFConfig, exist_ok=True)
-    return {"config": "registered", "model_type": MODEL_TYPE}
 
 
 # =============================================================================================
@@ -626,46 +578,3 @@ class MuseGlimmerForConditionalGeneration(nn.Module, SupportsLoRA, SupportsPP):
         return loaded_params
 
 
-# =============================================================================================
-# Registration
-# =============================================================================================
-
-
-def register_models(registry=None) -> Dict[str, object]:
-    """Teach transformers the ``muse_glimmer`` config, then register the architecture.
-
-    The config half must run first: vLLM reads ``config.json`` through
-    ``transformers.AutoConfig`` before it looks at architectures, and the checkpoint's
-    ``model_type: muse_glimmer`` is unknown to released transformers.  Registration is by
-    class path string, so importing this module's parameter tree waits until a checkpoint
-    with that architecture is actually resolved.
-
-    Failure-tolerant like every other plugin step: a missing vLLM registry or a duplicate
-    registration is a logged detail, never a boot failure.
-    """
-    info: Dict[str, object] = {
-        "arch": MODEL_ARCH,
-        "class_path": "tileinfer.bridge.models.muse_glimmer:MuseGlimmerForConditionalGeneration",
-        "registered": False,
-        "detail": "",
-    }
-    details = []
-    try:
-        details.append(str(register_config()))
-    except Exception as exc:  # noqa: BLE001 - a plugin step must never abort the boot
-        details.append(f"config registration raised {exc!r}")
-    try:
-        if registry is None:
-            from vllm.model_executor.models.registry import ModelRegistry
-
-            registry = ModelRegistry
-        registry.register_model(
-            MODEL_ARCH,
-            "tileinfer.bridge.models.muse_glimmer:MuseGlimmerForConditionalGeneration",
-        )
-        info["registered"] = True
-        details.append(f"registered {MODEL_ARCH} -> tileinfer.bridge.models.muse_glimmer")
-    except Exception as exc:  # noqa: BLE001 - a plugin step must never abort the boot
-        details.append(f"registration failed: {exc!r}")
-    info["detail"] = "; ".join(details)
-    return info
