@@ -60,6 +60,10 @@ include = ["tileinfer*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# The research modules live in the optional `tileinfer-research` distribution.  In a dev
+# checkout they are found through the same package name (`tileinfer.__path__` is extended by
+# `pkgutil.extend_path`), so tests keep importing their historical paths.
+pythonpath = ["research/src"]
 markers = [
   "npu: test requires an Ascend NPU",
   "tilelang: test requires the TileLang Ascend toolchain",

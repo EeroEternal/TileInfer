@@ -30,7 +30,6 @@ PACKAGE = ROOT / "tileinfer"
 ENGINE_FREE_PATHS: Tuple[str, ...] = (
     "serving",
     "attention",
-    "kernels",
     "contracts",
     "manifests",
     "resolve",
@@ -48,22 +47,21 @@ ENGINE_FREE_PATHS: Tuple[str, ...] = (
 FORBIDDEN_ANY_LEVEL = ("vllm", "vllm_ascend")
 FORBIDDEN_AT_MODULE_LEVEL = ("torch_npu",)
 
-#: Known violations, pinned to ``(path relative to tileinfer/, imported module)``.
-#:
-#: Both files contain the v2 GDN forward adapter (``torch.ops.vllm.qwen_gdn_attention_core``);
-#: they are not on the v3 request path and only legacy A/B code calls them.  Pinning the module
-#: keeps the guard honest: the line may move while the file is edited, but a *new* engine import
-#: in ``kernels/`` - including another module in these files - still fails.  They move to the
-#: research distribution in P2, after which this exception list must be empty.
-ENGINE_IMPORT_EXCEPTIONS: Tuple[Tuple[str, str], ...] = (
-    (
-        "kernels/gdn/proj_fusion.py",
-        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-    ),
-    (
-        "kernels/gdn/reorder.py",
-        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
-    ),
+#: Modules that live in the optional ``tileinfer-research`` distribution.  Production code
+#: must reach them only through the lazy aliases in ``tileinfer/__init__.py`` (attribute access
+#: on strings, not imports), so a plain import here means a production file depends on an
+#: optional wheel.
+RESEARCH_PREFIXES: Tuple[str, ...] = (
+    "tileinfer.attention",
+    "tileinfer.kernels",
+    "tileinfer.serving",
+    "tileinfer.testing",
+    "tileinfer.metadata",
+    "tileinfer.plan",
+    "tileinfer.utils",
+    "tileinfer.integrations",
+    "tileinfer.models.dsv41",
+    "tileinfer.providers.fused_moe_oot",
 )
 
 
@@ -116,13 +114,10 @@ def _matches(module: str, forbidden: str) -> bool:
 @pytest.mark.parametrize("path", list(_iter_files()), ids=lambda p: p.relative_to(ROOT).as_posix())
 def test_engine_free_layers_never_import_the_engine(path: pathlib.Path) -> None:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    relative = path.relative_to(PACKAGE).as_posix()
-    allowed = {module for where, module in ENGINE_IMPORT_EXCEPTIONS if where == relative}
     offenders = [
         f"{module} (line {line})"
         for module, line in _all_imports(tree)
         if any(_matches(module, forbidden) for forbidden in FORBIDDEN_ANY_LEVEL)
-        and not any(_matches(module, allow) for allow in allowed)
     ]
     assert not offenders, (
         f"{path.relative_to(ROOT)} imports engine code: {offenders}. "
@@ -154,3 +149,34 @@ def test_serving_and_attention_do_not_reach_into_the_legacy_adapters() -> None:
                 if "integrations" in module:
                     offenders.append(f"{path.relative_to(ROOT)}:{line} -> {module}")
     assert not offenders, f"new layers depend on the legacy adapters: {offenders}"
+
+
+def test_production_package_never_imports_the_research_distribution() -> None:
+    offenders = []
+    for path in _iter_files():
+        relative = path.relative_to(PACKAGE).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for module, line in _all_imports(tree):
+            if any(_matches(module, prefix) for prefix in RESEARCH_PREFIXES):
+                offenders.append(f"{relative}:{line} imports {module}")
+    assert not offenders, (
+        "production files import the optional research distribution: "
+        f"{offenders}. Move the shared code into tileinfer/ or expose it through the lazy "
+        "aliases in tileinfer/__init__.py."
+    )
+
+
+def test_research_overlay_does_not_shadow_production_package_files() -> None:
+    research = ROOT / "research" / "src" / "tileinfer"
+    if not research.is_dir():
+        pytest.skip("research distribution is not present in this checkout")
+    shadowing = sorted(
+        str(path.relative_to(research))
+        for path in research.rglob("__init__.py")
+        if path.parent == research
+        or path.parent.name in {"models", "providers"}
+    )
+    assert not shadowing, (
+        "the research distribution must not provide these package files, which belong to the "
+        f"production wheel: {shadowing}"
+    )

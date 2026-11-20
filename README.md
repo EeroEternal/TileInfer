@@ -94,6 +94,15 @@ python -m pip install -e '.[dev]'
 vllm.general_plugins → tileinfer.bridge.install:install
 ```
 
+注意力 SDK、Ascend 内核和 DeepSeek-V4.1 等研发模块在可选发行版里，部署不需要安装：
+
+```bash
+python -m pip install ./research   # 可选：tileinfer-research
+```
+
+两个发行版共享 `tileinfer` 包名但文件互不重叠，卸载研究包不会影响生产文件；边界见
+[项目结构](docs/project-structure.md)。
+
 模型运行前请核对对应运行手册中的 Python、transformers、CANN、权重和硬件要求，不要假设不同版本的组合已经验证。
 
 ## 快速开始

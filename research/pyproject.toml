@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tileinfer-research"
+version = "0.1.0.dev0"
+description = "Optional research distribution for TileInfer: attention SDK, Ascend kernels, DeepSeek-V4.1, serving/A-B tools"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+dependencies = ["tileinfer"]
+
+# The research tree is an *overlay* on the production package: it ships submodules under the
+# same ``tileinfer`` name and must never provide ``tileinfer/__init__.py``, ``models/__init__.py``
+# or ``providers/__init__.py``, because those files belong to the production wheel.  A namespace
+# find keeps the file sets disjoint; installing both wheels merges the subdirectories.
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = true
+include = ["tileinfer*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.json", "*.md"]

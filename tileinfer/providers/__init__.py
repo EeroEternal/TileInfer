@@ -20,6 +20,10 @@ importable and has no compatibility shims in the installed package; v3 code must
 
 from __future__ import annotations
 
+import pkgutil
+
+__path__ = pkgutil.extend_path(__path__, __name__)  # type: ignore[name-defined]
+
 from .catalog import ROUTE_O_PROVIDERS
 from .global_ import GLOBAL_PROVIDERS
 from .nemotron import CANDIDATES, MAMBA2_STATE, NEMOTRON_MOE

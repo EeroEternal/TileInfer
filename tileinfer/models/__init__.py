@@ -3,8 +3,12 @@
 Each subpackage is one architecture, written against plain ``torch`` so it can be constructed,
 loaded and unit-tested on a CPU box with no vLLM and no NPU:
 
-* ``tileinfer.models.dsv41`` — DeepSeek-V4.1-Flash (Compressor/Indexer sparse MLA, Engram,
-  Hyper-Connections, DSpark MTP, ViT).  Facts: ``docs/notes/dsv41-facts.md``.
+* ``tileinfer.models.state_layout`` — state shape/alignment helpers used by providers.
+* ``tileinfer.models.lfm3`` — the LFM3 checkpoint/config compatibility shim.
+
+DeepSeek-V4.1-Flash (``tileinfer.models.dsv41``) is research, not production: it moved to the
+``tileinfer-research`` distribution (``research/src/tileinfer/models/dsv41``).  The optional
+portion is picked up through ``pkgutil.extend_path`` below.
 
 Hard rule (mirrors ``docs/plan-vllm-native-backend.md`` §2): nothing under ``tileinfer/models``
 imports ``vllm``, ``torch_npu`` or ``vllm_ascend``.  The v3 engine adapter lives in
@@ -12,4 +16,10 @@ imports ``vllm``, ``torch_npu`` or ``vllm_ascend``.  The v3 engine adapter lives
 The v2 adapter is archived at ``legacy/v2/tileinfer/vllm/models/<arch>.py``.
 """
 
-__all__ = ["dsv41"]
+from __future__ import annotations
+
+import pkgutil
+
+__path__ = pkgutil.extend_path(__path__, __name__)  # type: ignore[name-defined]
+
+__all__ = ["lfm3", "state_layout"]

@@ -1,4 +1,4 @@
-"""The measurement channel: file-watched switches (``tileinfer.serving.flags``).
+"""The measurement channel: file-watched switches (``tileinfer.providers.flags``).
 
 This module exists only to make a **paired** A/B possible inside one server process (§27: restarting
 per arm has a 45% noise floor).  Two properties matter and are pinned here:
@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from tileinfer.serving import flags
+from tileinfer.providers import flags
 
 
 @pytest.fixture()

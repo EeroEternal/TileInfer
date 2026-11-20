@@ -239,7 +239,7 @@ def _swiglu(x: torch.Tensor) -> torch.Tensor:
     dispatcher.  That is exactly how the MoE oracles failed on the server while passing on a CPU-only
     laptop — ``torch_npu`` present differs from ``tensor on NPU``.
     """
-    from tileinfer.serving import flags  # noqa: PLC0415
+    from tileinfer.providers import flags  # noqa: PLC0415
 
     if flags.flag("moe_swiglu", "TILEINFER_MOE_SWIGLU", True):
         fn = _npu_swiglu_fn()
@@ -275,7 +275,7 @@ def _sorted_path_enabled() -> bool:
     and only changes the order in which segments are visited and how the combine is issued.  Its
     measured ratio at Qwen3.6 shapes is 2.57x (33.89 -> 13.19 ms/call), which is M2's exit bar.
     """
-    from tileinfer.serving import flags  # noqa: PLC0415 - keep the import off the module-load path
+    from tileinfer.providers import flags  # noqa: PLC0415 - keep the import off the module-load path
 
     return flags.flag("moe_sorted", "TILEINFER_MOE_SORTED", True)
 
@@ -294,7 +294,7 @@ def _device_path_enabled() -> bool:
     ``torch.empty`` rows were read through (``3.7e+19`` in the oracle).  Both primitives it uses are
     probed deterministic (§74 ``index_copy_``, §76 ``bmm``).
     """
-    from tileinfer.serving import flags  # noqa: PLC0415
+    from tileinfer.providers import flags  # noqa: PLC0415
 
     return flags.flag("moe_device_path", "TILEINFER_MOE_DEVICE_PATH", False)
 
@@ -353,7 +353,7 @@ def _moe_bmm_enabled() -> bool:
     stays, except that decode now has its own capture-safe form (:func:`_routed_device_into`) which
     pads to ``num_tokens`` rows and reads nothing back to the host.
     """
-    from tileinfer.serving import flags  # noqa: PLC0415
+    from tileinfer.providers import flags  # noqa: PLC0415
 
     return flags.flag("moe_bmm", "TILEINFER_MOE_BMM", True)
 
@@ -489,7 +489,7 @@ def _moe_strict() -> bool:
     validation covers the realistic case.  ``TILEINFER_MOE_STRICT=1`` (or ``moe_strict=1``) restores
     per-call validation while diagnosing a caller.
     """
-    from tileinfer.serving import flags  # noqa: PLC0415
+    from tileinfer.providers import flags  # noqa: PLC0415
 
     return flags.flag("moe_strict", "TILEINFER_MOE_STRICT", False)
 

@@ -117,21 +117,27 @@ L2 能凭声明和"假能力"算出完整决策；L5 是唯一会因上游升级
 
 ### 3.3 层 ↔ 目录
 
-目标树（**目录还没建，别按它去找文件**；现状见 status）：
+实际树（生产 wheel 与 research 可选分发，文件集合不相交）：
 
 ```
-tileinfer/
-├── cli/           # L0  部署期入口：构建 / 启动 / 体检 / 解释
-├── manifests/     # L1  每个模型一份声明（单一真相）
-├── models/        # L1  engine-free 模型辅助（state_layout / compat / 纯数学）
-├── weights/       # L1  计划：权重映射规则（当前落在 L5 bridge/weight_map.py）
-├── resolve/       # L2  能力探测 + 决策 + 计划 + 缺口清单
-├── contracts/     # L3  8 类契约（纯接口，可 CPU 测）
-├── providers/     # L4  厂商缺口的实现，按来源分目录（厂商已覆盖的不进）
-├── bridge/        # L5  唯一 import 上游；6 个接入点，按上游版本分目录
-├── kernels/       # L6  内核源码
-├── aot/           # L6  预编译内核集 + 内容寻址缓存（构建期用）
-└── observ/        # 横切：分相计时、剖析、计数（不属于主链）
+tileinfer/                 # 生产 wheel：模型支持层
+├── cli/                   # L0  plan build/show/verify、doctor
+├── manifests/             # L1  每个模型一份声明 + checkpoint 识别
+├── models/                # L1  engine-free 辅助（state_layout、lfm3 compat）
+├── resolve/               # L2  探测 + 决策 + 缺口
+├── contracts/             # L3  契约（纯接口，CPU 可测）
+├── providers/             # L4  缺口实现 + 统一 registry + A/B flags
+├── bridge/                # L5  唯一 import 上游；install/autostart/seams/impl_table
+│   ├── models/            #     路线 O 模型实现与注册（lfm3、muse_glimmer）
+│   └── parsers/           #     推理通道解析器（ATEM）
+└── observ/                # 横切：计数/审计
+research/                  # 可选 wheel：tileinfer-research（不进生产包）
+└── src/tileinfer/         # 同名 overlay，保留旧 import 路径
+    ├── attention/ kernels/    # SDK 与 Ascend 内核
+    ├── models/dsv41/          # DeepSeek-V4.1-Flash
+    ├── serving/ testing/      # plan/bucket/A-B/参考实现
+    └── metadata.py plan.py utils.py
+legacy/                    # 冻结、不进 wheel、只减不增
 ```
 
 | 目录 | 层 | 一句话职责 | 不许做什么 | v2 现状对应物 |
