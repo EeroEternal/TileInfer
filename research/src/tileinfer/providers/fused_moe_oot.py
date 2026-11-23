@@ -90,7 +90,7 @@ adapted.  The ``Patch.remove_when`` for the binding says exactly that.
 
 Import policy: **no ``vllm`` import, at module level or anywhere else.**  The base class arrives as
 an argument to :func:`make_oot_method`, so this module imports on a CPU box (it needs torch, because
-:func:`tileinfer.providers.moe.fused_experts` does), which is what lets ``tileinfer doctor`` and the
+:func:`tileinfer.providers.capability.moe.fused_experts` does), which is what lets ``tileinfer doctor`` and the
 CPU test suite exercise the whole mechanism.
 """
 
@@ -104,7 +104,7 @@ import torch
 # The *same* object the ``fused_experts`` binding in ``families/gdn_moe.py`` wraps as its baseline.
 # Reused by identity on purpose: the OOT kernel is a second call site for one implementation, not a
 # second implementation (``tests/test_fused_moe_oot.py`` pins the identity).
-from tileinfer.providers.moe import _QUANT_BOOL_ATTRS, _QUANT_VALUE_ATTRS, fused_experts
+from tileinfer.providers.capability.moe import _QUANT_BOOL_ATTRS, _QUANT_VALUE_ATTRS, fused_experts
 
 __all__ = [
     "OOT_CLASS_NAME",
@@ -135,7 +135,7 @@ def _announce(moe: Any, backend_name: str) -> None:
     """Say once which implementation the expert MLP runs through; debug on every layer after."""
     global _ANNOUNCED
     message = "TileInfer OOT MoE: %s installed for %s experts (backend=%s, in_dtype=%s); expert " \
-        "compute is tileinfer.providers.moe.fused_experts"
+        "compute is tileinfer.providers.capability.moe.fused_experts"
     args = (
         OOT_CLASS_NAME,
         getattr(moe, "num_experts", "?"),
@@ -158,7 +158,7 @@ def check_unquantized_config(moe: Any) -> None:
     """Refuse anything but an unquantised, single-rank, bf16/fp16 MoE config.
 
     Non-gated MLPs (``is_act_and_mul=False``, e.g. Nemotron's relu2 experts) are accepted: the
-    expert compute in ``tileinfer.providers.moe.fused_experts`` handles both the gated SwiGLU and
+    expert compute in ``tileinfer.providers.capability.moe.fused_experts`` handles both the gated SwiGLU and
     the non-gated relu2/silu forms.
 
     Attribute names are read defensively (``getattr`` with the upstream default), so this works on
@@ -185,7 +185,7 @@ def check_unquantized_config(moe: Any) -> None:
         raise NotImplementedError(
             "TileInfer OOT MoE: moe.has_bias=True is not implemented; upstream folds w13_bias/"
             "w2_bias into the quant config (unquantized_fused_moe_method.py:275-282) and "
-            "tileinfer.providers.moe.fused_experts has no bias argument, so running this config "
+            "tileinfer.providers.capability.moe.fused_experts has no bias argument, so running this config "
             "would silently drop the expert bias. Fail here instead."
         )
     if getattr(moe, "is_lora_enabled", False):
@@ -325,7 +325,7 @@ class TorchMoEKernel:
 
     ``apply`` takes the keyword set the stock ``forward_native`` passes
     (``unquantized_fused_moe_method.py:312-324``) and computes with
-    :func:`tileinfer.providers.moe.fused_experts`.
+    :func:`tileinfer.providers.capability.moe.fused_experts`.
     """
 
     #: Read WITHOUT parentheses, ``fused_moe_method_base.py:161``.  (``experts_cls.is_monolithic``

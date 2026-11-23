@@ -30,8 +30,9 @@
 > **2026-11-23 provider 作用域拆分与生产包解耦**：
 > 1) `providers/` 按作用域分层：`capability/`（`moe.py`、`state/short_conv.py`，与模型无关）
 >    与 `models/`（`nemotron/{__init__.py,mamba2.py}`，模型级实现+声明）；声明和 registry
->    仍在本层根。旧路径 `providers/moe.py`、`providers/state/`、`providers/nemotron/` 保留
->    re-export shim（legacy v2 动态导入与旧 plan locator 需要）。
+>    仍在本层根。旧扁平路径（`providers/moe.py`、`providers/state/`、`providers/nemotron/`）
+>    **不保留 shim**；legacy v2 的两个旧位置适配器改为指向新路径，拆分前的 plan 仍可读取、
+>    但需重新生成才能安装。
 > 2) locator 更新并产生新 plan id：`tileinfer.providers.capability.state.short_conv:ShortConvState`、
 >    `tileinfer.providers.capability.moe`、`tileinfer.providers.models.nemotron.mamba2`；
 >    旧 plan 仍可加载（locator 是字符串）。

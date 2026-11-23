@@ -21,13 +21,12 @@ Providers are implementations plus their five declarations (coverage, graphabili
 parallelism, evidence, delete condition).  They import torch and the capability contracts,
 never vLLM or vllm-ascend; installation belongs to ``tileinfer.bridge``.
 
-The old flat paths (``providers/moe.py``, ``providers/state/``, ``providers/nemotron/``) are
-deprecated re-export shims for legacy v2 imports and plans written before the scope split;
-new code imports ``capability.*`` / ``models.*`` directly.
+There are no re-export shims for the pre-split flat paths.  A plan written before the split
+still loads (its locators are just strings) but must be regenerated before use, because its
+``impl`` locators point at paths that no longer exist.
 
 The v2 operator tree was moved to ``legacy/v2/tileinfer/vllm/ops`` on 2026-11-16.  That path
-(``tileinfer.vllm``) has no shim; v3 code must not reference it.  The only compatibility files
-in this package are the provider re-exports listed above.
+(``tileinfer.vllm``) has no shim; v3 code must not reference it.
 """
 
 from __future__ import annotations

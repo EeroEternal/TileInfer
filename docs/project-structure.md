@@ -16,6 +16,8 @@
   `tileinfer/providers/__init__.py`；卸载 research 不会删除生产文件。
 - 生产包**不扫描** `research/`，也不读任何指向外部检出目录的环境变量；安装时两个 wheel
   的文件落在同一个 `tileinfer/` 目录，未安装 research 时无任何影响。
+- 拆分前的旧 provider 路径不保留 shim：旧 plan 仍可读取，但必须用 `tileinfer plan build`
+  重新生成后才能安装。
 - 开发检出的 `research/src` 由仓库根 `conftest.py` 在测试会话里显式挂载（`__path__`
   追加），这是测试设施，不是生产代码路径。
 - 生产代码不得 import research 模块（`tests/test_layer_deps.py` 里有一条 AST 守卫）；
@@ -44,7 +46,6 @@ tileinfer/
 │   ├── global_.py       #   声明：全局默认
 │   ├── catalog.py       #   声明：模型作用域（route-O）
 │   └── registry.py      #   唯一查询入口
-│   # moe.py / state/ / nemotron/ 为旧路径兼容 shim，新代码不得再用
 ├── models/              # engine-free 辅助：state_layout、lfm3 config compat
 ├── bridge/              # 唯一允许 import vLLM/vllm-ascend 的包
 │   ├── install.py       # vllm.general_plugins 唯一入口
