@@ -14,7 +14,7 @@ from typing import Dict, List, Tuple
 from ..contracts.capabilities import Capability, ProviderSpec
 from .catalog import ROUTE_O_PROVIDERS
 from .global_ import GLOBAL_PROVIDERS
-from .models.nemotron import CANDIDATES
+from .candidates import CANDIDATES
 from .vendor import VENDOR_PROVIDERS
 
 

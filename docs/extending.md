@@ -144,9 +144,9 @@ compat hook、seam 都返回 `InstallResult(ok/installed/skipped/failed/detail)`
 
 - 不在 `legacy/v2/` 新增/修改实现；那里只是历史参照。
 - v3 模块不得 import `tileinfer.vllm`；`import tileinfer.vllm` 现在应当失败。
-- 新算子/适配器放 `tileinfer/providers/`（L4）：与模型无关的实现放 `capability/`，模型级
-  实现放 `models/<model>/`；只 import torch/契约。需要 import vLLM 或 vllm-ascend 的安装
-  代码放 `tileinfer/bridge/`（L5）。
+- 新算子/适配器放 `tileinfer/providers/capability/`（L4），按能力命名；模型关联写进
+  `ProviderSpec.covers`/`scope` 和 manifest，不要按模型族建目录。只 import torch/契约。
+  需要 import vLLM 或 vllm-ascend 的安装代码放 `tileinfer/bridge/`（L5）。
 - 新模型必须有 `ModelManifest`（不是 v2 的 `ModelProfile`）；不能靠"默认声明 + 改一个
   family"跑起来。模型相关事实写 manifest，算子到 vLLM 名字的绑定写 bridge 的显式表。
 - 计划是唯一安装依据：`Plan.servable=false` 时拒绝安装非厂商 provider，且**没有环境变量

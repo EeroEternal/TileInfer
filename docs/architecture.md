@@ -126,7 +126,7 @@ tileinfer/                 # 生产 wheel：模型支持层
 ├── models/                # L1  engine-free 辅助（state_layout、lfm3 compat）
 ├── resolve/               # L2  探测 + 决策 + 缺口
 ├── contracts/             # L3  契约（纯接口，CPU 可测）
-├── providers/             # L4  缺口实现（capability/ 能力级、models/ 模型级）+ registry + flags
+├── providers/             # L4  缺口实现（按能力放 capability/）+ registry + flags
 ├── bridge/                # L5  唯一 import 上游；install/autostart/seams/impl_table
 │   ├── models/            #     路线 O 模型实现与注册（lfm3、muse_glimmer）
 │   └── parsers/           #     推理通道解析器（ATEM）

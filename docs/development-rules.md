@@ -126,12 +126,16 @@ candidate_providers(capability)
 - 在 seam 里按 provider 名字写 `if name == "tileinfer.short_conv"`；
 - 新增 provider 只加到某一张表而忘记 registry / plan / doctor。
 
-实现按“作用域”分目录，声明与 registry 留在本层根：
+实现只按能力分目录，模型关联写在声明里：
 
 ```text
-capability/   providers/capability/moe.py、capability/state/short_conv.py   # 与模型无关
-models/       providers/models/nemotron/{__init__.py,mamba2.py}             # 模型级实现+声明
+capability/    providers/capability/moe.py、capability/state/{mamba2,short_conv}.py
+candidates.py  candidate 声明（纯数据；当前是 Nemotron 的 Mamba2/MoE）
 ```
+
+不要建 `providers/models/<family>/`：provider 是能力缺口的实现，同一个能力可以被多个模型
+声明；按模型族分会制造大量一次性目录和重复实现，而且 registry 根本不会按模型族查询。
+模型专属的运行时/适配在 `bridge/models/<arch>.py`，不在 provider 层。
 
 四类来源仍然存在，但只由 registry 解释：
 
@@ -139,7 +143,7 @@ models/       providers/models/nemotron/{__init__.py,mamba2.py}             # �
 vendor    providers/vendor.py
 global    providers/global_.py
 route_o   providers/catalog.py
-candidate providers/models/nemotron/
+candidate providers/candidates.py
 ```
 
 ## 5. Provider 声明规范

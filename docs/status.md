@@ -27,21 +27,21 @@
 >    `bridge/parsers/atem.py`（旧路径 re-export，locator 变化会生成新 plan id）。
 >
 >
-> **2026-11-23 provider 作用域拆分与生产包解耦**：
-> 1) `providers/` 按作用域分层：`capability/`（`moe.py`、`state/short_conv.py`，与模型无关）
->    与 `models/`（`nemotron/{__init__.py,mamba2.py}`，模型级实现+声明）；声明和 registry
->    仍在本层根。旧扁平路径（`providers/moe.py`、`providers/state/`、`providers/nemotron/`）
->    **不保留 shim**；legacy v2 的两个旧位置适配器改为指向新路径，拆分前的 plan 仍可读取、
->    但需重新生成才能安装。
-> 2) locator 更新并产生新 plan id：`tileinfer.providers.capability.state.short_conv:ShortConvState`、
->    `tileinfer.providers.capability.moe`、`tileinfer.providers.models.nemotron.mamba2`；
->    旧 plan 仍可加载（locator 是字符串）。
-> 3) 生产包彻底不碰 `research/`：删除 `tileinfer/__init__.py`、`models/__init__.py`、
+> **2026-11-23 provider 按能力收敛、生产包与 research 解耦**：
+> 1) `providers/` 只按能力组织实现：`capability/moe.py`、`capability/state/{mamba2,short_conv}.py`；
+>    candidate 声明集中到 `candidates.py`（纯数据），其余声明与 registry 留在本层根。不建
+>    `models/<family>/`：模型关联由 `covers`/`scope` 和 manifest 表达，registry 查询仍只按
+>    capability + covers，没有模型族分支。
+> 2) 删除旧扁平路径 shim（`providers/moe.py`、`providers/state/`、`providers/nemotron/`）；
+>    legacy v2 的两个“已废弃位置”适配器改指新路径；拆分前的 plan 仍可读取，但须重新生成
+>    后才能安装。
+> 3) locator：`tileinfer.providers.capability.state.short_conv:ShortConvState`、
+>    `tileinfer.providers.capability.moe`、`tileinfer.providers.capability.state.mamba2`。
+>    LFM3 的 short_conv locator 未变；Nemotron 两个 candidate 的 plan id 变化。
+> 4) 生产包彻底不碰 `research/`：删除 `tileinfer/__init__.py`、`models/__init__.py`、
 >    `providers/__init__.py` 里的 `TILEINFER_RESEARCH_SRC` overlay；开发检出的 overlay 只在
 >    仓库根 `conftest.py` 里挂载。根包仍保留显式访问才加载的旧 SDK 名兼容 alias。
 >
-> 验证：provider 相关用例按文件重跑；`test_package_boundary` 改为在子进程里显式挂载
-> overlay，证明生产包自身不再扫描 research。
 > 验证：`tests/test_layer_deps.py`（含生产不得 import research、字符串 locator 两条新守卫）、
 > `test_v3_contracts`、`test_autostart`、`test_p0/p1/p2`、`test_v3_impl_table`、
 > `test_nemotron_offline`、`test_serving_flags`、`test_atem_reasoning` 等按文件单独通过；

@@ -1,4 +1,8 @@
-"""Nemotron v3 providers: implementations of the vendor gaps this model needs.
+"""Candidate declarations: providers with evidence but no target real-weight C1/C2 yet.
+
+Data only - the implementations live under ``capability/``.  A candidate is keyed by its
+capability and constrained by ``covers`` (here ``mixer`` / ``model_type`` / activation); it is
+never a selectable default until its evidence is upgraded.
 
 The entries here are **candidates**, not defaults.  They exist because vllm-ascend has
 no Mamba2 SSD/state implementation and its non-gated relu2 expert MLP is rejected at the
@@ -11,12 +15,12 @@ The implementations are pure torch and import no engine symbol.  Installation is
 
 from __future__ import annotations
 
-from ....contracts.capabilities import Capability, InstallAction, ProviderSpec
+from ..contracts.capabilities import Capability, InstallAction, ProviderSpec
 
 MAMBA2_STATE = ProviderSpec(
     capability=Capability.STATE_LINEAR,
     name="tileinfer.mamba2_state",
-    impl="tileinfer.providers.models.nemotron.mamba2",
+    impl="tileinfer.providers.capability.state.mamba2",
     source="tileinfer",
     graphable=True,
     covers={"mixer": "mamba2"},

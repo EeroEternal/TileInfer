@@ -73,7 +73,7 @@ def _bind_attribute(path: str, impl: Callable[..., Any]) -> str:
 
 
 def _install_mamba2(report: ImplReport) -> None:
-    from tileinfer.providers.models.nemotron import mamba2
+    from tileinfer.providers.capability.state import mamba2
 
     _install_mamba2_ascend_spec_metadata(report)
     for op, paths in _MAMBA2_TARGETS.items():

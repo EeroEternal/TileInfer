@@ -53,7 +53,7 @@ def main() -> int:
         if "mamba_mixer2" in _read(path) or "ssd_combined" in _read(path)
     ]
     project = Path(__file__).resolve().parents[2]
-    ti_mamba = project / "tileinfer/providers/models/nemotron/mamba2.py"
+    ti_mamba = project / "tileinfer/providers/capability/state/mamba2.py"
     ti_moe = project / "tileinfer/bridge/nemotron_moe.py"
 
     checks = [

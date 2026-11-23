@@ -13,9 +13,13 @@ Directory layout:
 
 * ``capability/`` - model-agnostic implementations named after the capability they serve
   (``moe.py``, ``state/short_conv.py``);
-* ``models/`` - model-scoped implementations and declarations (``nemotron/``);
-* the flat modules at this level are the declarations (``vendor.py``, ``global_.py``,
-  ``catalog.py``) and the registry (``registry.py``, ``flags.py``).
+* ``candidates.py`` - candidate declarations (data only, currently Nemotron's Mamba2/MoE);
+* the other flat modules are the declarations (``vendor.py``, ``global_.py``, ``catalog.py``)
+  and the registry (``registry.py``, ``flags.py``).
+
+Model association is never a directory: it is the ``covers``/``scope`` fields plus the model
+manifest.  A model that lacks a capability takes it from ``capability/``; there is no per-model
+family lookup.
 
 Providers are implementations plus their five declarations (coverage, graphability,
 parallelism, evidence, delete condition).  They import torch and the capability contracts,
@@ -33,7 +37,7 @@ from __future__ import annotations
 
 from .catalog import ROUTE_O_PROVIDERS
 from .global_ import GLOBAL_PROVIDERS
-from .models.nemotron import CANDIDATES, MAMBA2_STATE, NEMOTRON_MOE
+from .candidates import CANDIDATES, MAMBA2_STATE, NEMOTRON_MOE
 from .registry import (
     ProviderRecord,
     candidate_providers,
