@@ -2,7 +2,7 @@
 
 vLLM 0.23's ``FusedMoE.__init__`` refuses ``is_act_and_mul=False`` on anything but CUDA/XPU
 (``layer.py:367-372``) before the OOT quant method is selected.  The non-gated expert MLP itself
-is implemented in ``tileinfer.providers.moe.fused_experts``; the guard is a platform allow-list, not
+is implemented in ``tileinfer.providers.capability.moe.fused_experts``; the guard is a platform allow-list, not
 an algorithm check.  This module swaps the module-level ``current_platform`` object for the
 duration of that one constructor call: every attribute is forwarded, only ``is_cuda()`` answers
 True.  The vendored source is not edited and no other call in the process sees the proxy.
@@ -81,7 +81,7 @@ def install_ascend_non_gated_experts() -> bool:
         from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
             UnquantizedFusedMoEMethod,
         )
-        from tileinfer.providers.moe import fused_experts
+        from tileinfer.providers.capability.moe import fused_experts
     except Exception as exc:  # noqa: BLE001 - CPU / non-Ascend environments are fine
         logger.debug("TileInfer OOT MoE: Ascend non-gated hook not installed (%r)", exc)
         return False

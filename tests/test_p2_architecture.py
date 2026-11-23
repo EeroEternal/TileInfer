@@ -27,7 +27,7 @@ def test_registry_sees_all_origins_and_runtime_global_entries(monkeypatch) -> No
     test_spec = ProviderSpec(
         capability=Capability.NORM_RMS,
         name="tileinfer.test_global",
-        impl="tileinfer.providers.state.short_conv",
+        impl="tileinfer.providers.capability.state.short_conv",
         source="tileinfer",
         graphable=False,
         evidence="test",

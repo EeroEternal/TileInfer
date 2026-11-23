@@ -104,7 +104,7 @@ def test_mamba2_binder_writes_only_the_selected_targets(monkeypatch) -> None:
     report = impl_table.install(_plan("tileinfer.mamba2_state"))
     assert report.ok is True, report.failed
     assert len(report.installed) == 9  # 4 primary + 4 aliases + provider marker
-    from tileinfer.providers.nemotron import mamba2
+    from tileinfer.providers.models.nemotron import mamba2
 
     assert (
         modules[

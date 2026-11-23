@@ -10,7 +10,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from tileinfer.providers.nemotron.mamba2 import (
+from tileinfer.providers.models.nemotron.mamba2 import (
     _causal_conv1d_update_capture,
     _selective_state_update_capture,
     causal_conv1d_fn,

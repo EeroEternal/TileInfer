@@ -17,7 +17,7 @@ from tileinfer.contracts.capabilities import CAPABILITIES, Capability, ProviderS
 from tileinfer.contracts.gaps import Gap, GapReport
 from tileinfer.contracts.manifest import ModelManifest
 from tileinfer.contracts.plan import ACCESS_POINTS, MAX_ACCESS_POINTS, Plan
-from tileinfer.manifests import MANIFESTS, QWEN3_6, find_manifest
+from tileinfer.manifests import LFM3_1_7, MANIFESTS, QWEN3_6, find_manifest
 from tileinfer.resolve.decide import decide
 from tileinfer.resolve.probe import Environment
 
@@ -438,4 +438,25 @@ def test_atem_locator_move_changes_the_plan_id_but_keeps_old_plans_loadable() ->
     assert old.reasoning_parser_impl == "tileinfer.bridge.models.atem:AtemReasoningParser"
     assert old.plan_id != plan.plan_id
     # Re-serialising a historical plan reproduces its id: the old evidence stays checkable.
+    assert Plan.from_dict(old.as_dict()).plan_id == old.plan_id
+
+
+def test_provider_locator_move_changes_the_plan_id_but_keeps_old_plans_loadable() -> None:
+    """Locators are plan identity: the scope split mints new ids, old evidence stays loadable."""
+    plan, _report = decide(LFM3_1_7, _vendor_env())
+    selection = next(s for s in plan.selections if "short_conv" in s.impl)
+    assert selection.impl == (
+        "tileinfer.providers.capability.state.short_conv:ShortConvState"
+    )
+    old_impl = "tileinfer.providers.state.short_conv:ShortConvState"
+    payload = {
+        **plan.as_dict(),
+        "selections": [
+            {**item.as_dict(), "impl": old_impl if item is selection else item.impl}
+            for item in plan.selections
+        ],
+        "plan_id": "",
+    }
+    old = Plan.from_dict(payload)
+    assert old.plan_id != plan.plan_id
     assert Plan.from_dict(old.as_dict()).plan_id == old.plan_id

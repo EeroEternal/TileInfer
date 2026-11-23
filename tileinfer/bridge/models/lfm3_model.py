@@ -4,7 +4,7 @@ LFM3 has no upstream vLLM class and its HF remote code is not compatible with vL
 attention layout.  This module provides the model structure against vLLM's layer primitives:
 gated short convolutions, sliding/full GQA attention with per-head output gates and two RoPE
 parameter sets, sandwich norms and a SwiGLU MLP.  The convolution math lives in the
-engine-free provider ``tileinfer.providers.state.short_conv``; this file only owns the state
+engine-free provider ``tileinfer.providers.capability.state.short_conv``; this file only owns the state
 cache and metadata plumbing.
 """
 
@@ -63,7 +63,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
 from ...models.state_layout import short_conv_state_layout
-from ...providers.state.short_conv import ShortConvState
+from ...providers.capability.state.short_conv import ShortConvState
 from ..weight_map import LFM3_WEIGHT_MAP, load_weights as load_mapped_weights
 
 

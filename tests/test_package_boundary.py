@@ -22,8 +22,6 @@ def _run(
         "PATH": "/usr/bin:/bin",
         "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
     }
-    if with_research:
-        env["TILEINFER_RESEARCH_SRC"] = str(RESEARCH_SRC)
     # ``-S`` skips site-packages, which on a dev box may contain an *editable* finder for
     # another checkout of this same package: that finder would resolve the SDK even though
     # the research overlay is absent, hiding the behaviour under test.
@@ -68,8 +66,19 @@ def test_lazy_alias_without_research_names_the_optional_distribution() -> None:
     assert "missing-as-expected" in proc.stdout
 
 
-def test_lazy_alias_resolves_when_research_is_on_the_path() -> None:
-    code = (
+MOUNT_RESEARCH = (
+    "import pathlib\n"
+    "import tileinfer, tileinfer.models, tileinfer.providers\n"
+    f"_base = pathlib.Path({str(RESEARCH_SRC)!r}) / 'tileinfer'\n"
+    "for _pkg, _sub in ((tileinfer, ''), (tileinfer.models, 'models'), (tileinfer.providers, 'providers')):\n"
+    "    _p = _base / _sub\n"
+    "    if _p.is_dir() and str(_p) not in _pkg.__path__:\n"
+    "        _pkg.__path__.append(str(_p))\n"
+)
+
+
+def test_lazy_alias_resolves_when_research_is_mounted() -> None:
+    code = MOUNT_RESEARCH + (
         "import sys\n"
         "import tileinfer\n"
         "assert 'tileinfer.attention' not in sys.modules\n"

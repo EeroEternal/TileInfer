@@ -17,7 +17,7 @@ ROUTE_O_PROVIDERS: Dict[str, ProviderSpec] = {
     "tileinfer.short_conv": ProviderSpec(
         capability=Capability.STATE_LINEAR,
         name="tileinfer.short_conv",
-        impl="tileinfer.providers.state.short_conv:ShortConvState",
+        impl="tileinfer.providers.capability.state.short_conv:ShortConvState",
         source="tileinfer",
         graphable=True,
         covers={

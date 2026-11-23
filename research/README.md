@@ -24,12 +24,13 @@ pip install ./research           # 可选研发包（与生产包文件集合不
 在仓库根目录运行测试即可：
 
 ```bash
-PYTHONPATH=research/src .venv_v3/bin/python -m pytest tests/
+.venv_v3/bin/python -m pytest tests/
 ```
 
-开发检出里 `tileinfer/__init__.py` 只认显式设置的 `TILEINFER_RESEARCH_SRC`（仓库
-`conftest.py` 会自动设置），不扫描 `sys.path`，避免把另一份旧 checkout 混进来；
-未设置时没有任何效果，`tileinfer.BatchAttention` 会以“可选依赖缺失”报错。
+仓库根 `conftest.py` 会在测试会话里把 `research/src` 挂到 `tileinfer`、`tileinfer.models`、
+`tileinfer.providers` 的 `__path__` 上。这是测试设施：生产包本身不扫描 `research/`，也不读
+指向外部检出的环境变量；未安装 research 时 `tileinfer.BatchAttention` 会以“可选依赖缺失”
+报错。
 
 ## 边界
 

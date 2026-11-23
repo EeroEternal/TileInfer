@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from tileinfer.manifests import find_manifest
-from tileinfer.providers.state.short_conv import ShortConvState
+from tileinfer.providers.capability.state.short_conv import ShortConvState
 from tileinfer.resolve.decide import decide
 from tileinfer.resolve.probe import Environment
 

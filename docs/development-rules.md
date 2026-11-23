@@ -11,7 +11,7 @@
 | L1 engine-free 辅助 | `tileinfer/models/` | `contracts`、标准库、torch（纯数学） | vLLM / vllm-ascend |
 | L2 决策 | `tileinfer/resolve/` | `contracts`、`manifests`、`providers` 的声明 | 引擎、provider 实现 |
 | L3 契约 | `tileinfer/contracts/` | 标准库 | 引擎、模型实现 |
-| L4 Provider 声明/实现 | `tileinfer/providers/` | `contracts`、torch | vLLM / vllm-ascend |
+| L4 Provider 声明/实现 | `tileinfer/providers/`（能力级 `capability/`、模型级 `models/`） | `contracts`、torch | vLLM / vllm-ascend |
 | L5 Bridge / 模型 payload | `tileinfer/bridge/` | vLLM、vllm-ascend、providers、models | 被 L1–L4 import |
 | R 可选研发 | `research/src/tileinfer/` | torch、生产包 | 生产代码反向 import |
 
@@ -26,6 +26,8 @@
   懒加载 alias 暴露。`tests/test_layer_deps.py` 有两条守卫：AST 扫描和字符串 locator。
 - research 发行版不得提供 `tileinfer/__init__.py`、`tileinfer/models/__init__.py`、
   `tileinfer/providers/__init__.py`，否则两个 wheel 会互相覆盖。
+- 生产包不得读取或扫描仓库根 `research/`：生产代码里不出现指向 research 目录的环境变量、
+  路径拼接或 `extend_path`。开发检出的 overlay 只允许在测试 `conftest.py` 里挂载。
 - `legacy/v2/` 是历史归档，不新增功能、不新增测试、不 import。
 - 新代码不得引入 `tileinfer.vllm` 路径。
 
@@ -124,13 +126,20 @@ candidate_providers(capability)
 - 在 seam 里按 provider 名字写 `if name == "tileinfer.short_conv"`；
 - 新增 provider 只加到某一张表而忘记 registry / plan / doctor。
 
+实现按“作用域”分目录，声明与 registry 留在本层根：
+
+```text
+capability/   providers/capability/moe.py、capability/state/short_conv.py   # 与模型无关
+models/       providers/models/nemotron/{__init__.py,mamba2.py}             # 模型级实现+声明
+```
+
 四类来源仍然存在，但只由 registry 解释：
 
 ```text
 vendor    providers/vendor.py
 global    providers/global_.py
 route_o   providers/catalog.py
-candidate providers/nemotron/
+candidate providers/models/nemotron/
 ```
 
 ## 5. Provider 声明规范

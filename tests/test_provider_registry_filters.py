@@ -18,7 +18,7 @@ def _spec(name: str, status: str, capability: Capability = Capability.STATE_LINE
     return ProviderSpec(
         capability=capability,
         name=name,
-        impl="tileinfer.providers.state.short_conv:ShortConvState",
+        impl="tileinfer.providers.capability.state.short_conv:ShortConvState",
         source="tileinfer",
         graphable=False,
         covers={"mixer": "short_conv"},
