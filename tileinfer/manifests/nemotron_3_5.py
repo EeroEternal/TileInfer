@@ -92,6 +92,7 @@ NEMOTRON_3_5_DRAFT = ModelManifest(
         )
     ),
     benchmark={
+        "api": "completion",
         "prompt": "The capital of France is",
         "max_tokens": 16,
         "temperature": 0.0,

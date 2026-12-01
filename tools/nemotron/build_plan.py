@@ -54,6 +54,11 @@ def main(argv: list[str] | None = None) -> int:
         "access_points": plan.access_points,
         "note": "plan for bring-up only; not a support claim; draft is not in MANIFESTS",
     }
+    if args.allow_candidates:
+        # Explicit per-plan marker: the plan is still unservable and still records both
+        # candidate gaps, but the bridge may install the candidate providers for this
+        # labelled bring-up run.  No ambient env var is involved.
+        plan.instrumentation["bringup"] = True
     plan.write(args.out)
     print(json.dumps(view, ensure_ascii=False, indent=2))
     return 0

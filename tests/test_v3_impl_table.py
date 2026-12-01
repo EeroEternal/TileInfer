@@ -39,6 +39,17 @@ def test_unservable_plan_refuses_non_vendor_provider(monkeypatch) -> None:
     assert "servable=false" in report.failed["plan"]
 
 
+def test_unservable_plan_can_be_installed_only_by_explicit_bringup() -> None:
+    # A candidate plan is deliberately unservable, but C4/C1 evidence must still be
+    # collectable.  The escape hatch is an explicit argument on the internal call, never
+    # an ambient environment variable.
+    plan = _plan("tileinfer.not_a_provider")
+    plan.servable = False
+    report = impl_table.install(plan, allow_unservable=True)
+    assert "servable=false" not in report.failed.get("plan", "")
+    assert "no v3 provider binder" in report.failed["tileinfer.not_a_provider"]
+
+
 def test_unknown_provider_is_refused_not_guessed() -> None:
     report = impl_table.install(_plan("tileinfer.not_a_provider"))
     assert report.ok is False

@@ -85,7 +85,7 @@ def main(argv: Optional[list] = None) -> int:
     p_build.add_argument("--out", required=True, help="plan JSON to write")
     p_build.add_argument("--gaps", default=None, help="gap report JSON (default: <out>.gaps.json)")
     p_build.add_argument("--manifest-id", default=None, help="override the declaration lookup key")
-    p_build.add_argument("--policy", default="vendor_first", choices=POLICIES)
+    p_build.add_argument("--policy", default="tileinfer_first", choices=POLICIES)
     for axis, flag in (("tp", "--tp"), ("ep", "--ep"), ("dp", "--dp"), ("pp", "--pp")):
         p_build.add_argument(
             flag,

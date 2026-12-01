@@ -1,13 +1,16 @@
-"""Implementation providers for operators the vendor cannot serve.
+"""Implementation providers: gap fills and validated performance replacements.
 
-Qwen3.6 needs no provider: every capability it declares is served by vllm-ascend.  LFM3 is
-the first model with a real gap - its short convolution state is not GDN - so
+A provider exists either because the vendor cannot serve a capability, or because ours is
+measurably faster end-to-end and has passed the admission gate in ``docs/extending.md`` §3.0.
+The default policy prefers ours when it is selectable; vendor entries stay in the plan table
+as the A/B baseline and the rollback path.  Qwen3.6 currently uses the vendor for every
+capability; LFM3's short convolution state is a real gap, so
 ``capability/state/short_conv.py`` exists and is declared as the out-of-tree model's own state provider.
 
-A provider is written only when the vendor cannot use a capability at all, cannot run it
-correctly, or cannot run it at the shape we need (``docs/extending.md`` §3.0).  Serving a
-capability the vendor already serves is not a gap, and re-implementing it is the cost v2
-already paid.
+A provider is either a gap fill (the vendor cannot run the capability, run it correctly, or
+run it at the needed shape) or a validated performance replacement (the vendor runs it, ours
+is faster end-to-end and has passed the admission gate).  The second kind is preferred by the
+default policy; both kinds keep the vendor declaration as the baseline and rollback path.
 
 Directory layout:
 
@@ -43,6 +46,7 @@ from .registry import (
     candidate_providers,
     find_provider,
     global_provider,
+    global_providers,
     provider_specs,
     providers_for,
     records,
@@ -75,6 +79,7 @@ __all__ = [
     "records",
     "records_for",
     "global_provider",
+    "global_providers",
     "vendor_provider",
     "route_providers",
     "candidate_providers",

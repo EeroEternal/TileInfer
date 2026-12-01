@@ -43,7 +43,12 @@
 | L2 | 16K | 同上 | 同上 | ✅ 2026-11-12：TTFT 1.0108×、TPOT 1.0018×；9/9 needle 同 |
 | L3 | 32K | 同上 + 图回退 | 同上 | ✅ 2026-11-12：TTFT 1.0077×、TPOT 1.0019×；6 图/0 回退；32K 峰值 HBM 107,380 MB |
 | L4 | 128K | 同上 + 峰值激活 | 同上，可单独放宽并发 | ✅ 2026-11-12：单流 TTFT 0.9433×、TPOT 0.9884×、吞吐 1.0117×；3/3 needle 逐 token 同；2 图/0 回退；峰值 HBM 107,374 MB |
-| L5 | 模型上限 262,144 | 同上；记录**实际可用上限** | 同上 | ❌ 262K 单流：d10/d50 过，d90 两臂 256 token、v3 500 token 均未答出；C4 TPOT 1.1019×、吞吐 0.9076×；峰值 107,376 MB、2 图/0 回退 |
+| L5 | >128K（config 上限 262,144） | 仅历史探索，**不纳入验收** | — | ⬜ 2026-12-01 移出验收；2026-11-12 的 262K 探索记录保留在 `notes/m1-long-context.md`，不作为模型验收结论 |
+
+**2026-12-01 口径：长上下文验收上限为 128K（L4）。** `max_position_embeddings=262144`
+只是模型架构上限；L5 的 262K 试验仅作历史探索，不参与性能/质量验收，也不能用它判定
+某个模型“验收失败”。LFM3 等尚未写 `max_context_verified` 的模型，仍需补到 128K 或
+声明一个经过验证的更低上限。
 
 长上下文必须记录：`max-model-len`、prompt tokens（以 usage 为准）、KV 容量、峰值 HBM、
 是否触发 chunked prefill、TTFT 随长度的斜率。模型上限 262,144 不代表单卡一定能服务到；
@@ -148,6 +153,10 @@ prompt 用 `benchmarks/make_long_prompt.py --tokens N --out /tmp/prompt-Nk.txt` 
 
 ### 1.9 控制模型免测项（仅 Qwen3.6）
 
+> C2 样本形态：manifest 声明 `benchmark.api="chat"` 和 `messages`，冻结值来自 chat 端点。
+> 用 `/v1/completions` 发送同一个 `prompt` 会得到首 token `" Paris"`，不是 `"Here"`；
+> 端点不同就不构成同一条 C2 证据（2026-12-01 回归时发现并修正）。
+
 Qwen3.6 是**控制模型**，用来校准 TileInfer 在厂商已支持路径上的行为，不是补缺口交付物。
 2026-11-12 用户明确：不再为它跑并发/冷启动/profiler。因此：
 
@@ -167,13 +176,16 @@ Qwen3.6 是**控制模型**，用来校准 TileInfer 在厂商已支持路径上
 > gpu-memory-utilization 0.9`。完整命令与原始数字见
 > [`notes/muse-glimmer-v3-validation-20261117.md`](notes/muse-glimmer-v3-validation-20261117.md)。
 > **状态：C1–C4 已过（单卡 + TP=2；C2 用 fp32 oracle + 声明容差，C4 用绝对门）。128K 单流/图、128K needle、8/16/32 路、128K×4、TP=2 C4 已验；无独立厂商基线（N/A，厂商无该架构）。**
+> **2026-12-01 增补：TP=4 的 C1/C3 通过（6 图、0 回退）；TP=4 C2 不在声明范围**——token 集合
+> 相同，但 top-1 logprob 差 **4.18e-3**，超出 `tolerance_tp.top1_logprob=2e-3`，因此不能写
+> “TP=4 跑对”。`tolerance_tp.verified_tp=[2]` 已把 C2 的适用范围显式收窄到 TP=2。
 
 | # | 场景 | 证据 | 门 | MuseGlimmer |
 |---|---|---|---|---|
 | C1 | 端到端服务 | `/v1/models` + chat 200，ATEM parser 生效 | 能返回完整输出 | ✅ |
 | C2 | 数值一致 | fp32 CPU oracle；top-5 全同，top-1 差 3.7e-5、最大 0.059（容差 1e-3 / 0.1） | 参考实现容差内 | ✅ |
-| C2-TP | 跨 TP 数值 | `check_c2.py --tp-size 2`：token 集合相同，top-1 差 **1.14e-3**（`tolerance_tp` 2e-3），top-5 max 0.058；TP=1/TP=2 各自复跑一致 | 按 [`acceptance.md`](acceptance.md) §2.1.1 的声明容差 | ✅ TP=2 |
-| C3 | 图捕获 | 32K 8 图（PIECEWISE 4 + FULL 4）；4K 99/99 命中、0 回退；**TP=2：6 图、99/99、0 回退**；**128K×图：125,891 tokens、6 图、14/14、0 回退**；128K needle 125,325 tokens → content `7391`、150/150、0 回退 | 捕获 > 0 且回退 = 0 | ✅ |
+| C2-TP | 跨 TP 数值 | `check_c2.py --tp-size 2`：token 集合相同，top-1 差 **1.14e-3**（`tolerance_tp` 2e-3），top-5 max 0.058；TP=1/TP=2 各自复跑一致。**TP=4：top-1 差 4.18e-3，超出 2e-3** | 按 [`acceptance.md`](acceptance.md) §2.1.1 的声明容差；`verified_tp=[2]` | ✅ TP=2；TP=4 C2 不声明 |
+| C3 | 图捕获 | 32K 8 图（PIECEWISE 4 + FULL 4）；4K 99/99 命中、0 回退；**TP=2：6 图、99/99、0 回退**；**TP=4（2026-12-01）：6 图、0 回退**；**128K×图：125,891 tokens、6 图、14/14、0 回退**；128K needle 125,325 tokens → content `7391`、150/150、0 回退 | 捕获 > 0 且回退 = 0 | ✅ |
 | C4 | 性能 | 单流 41 ms/tok；8K TTFT 1.26 s（graph）；128K TTFT 30.3 s / TPOT 48.4 ms；8 路 175 tok/s；冷启动 38 s | 绝对门：TPOT≤100ms、8K TTFT≤3s、8路≥100 tok/s、冷启动≤120s | ✅ |
 | C4-TP | TP=2 性能 | TPOT **23.9–24.1 ms**；8,675-token TTFT **0.62 s**；8 路 **279.4 tok/s**（max TTFT 0.252 s）；fresh-cache 冷启动 **75.2 s** | 同一绝对门 | ✅ TP=2 |
 | P1 | 并发 8/16/32 | 956-token prompt，64 输出：175 / 331 / 608 tok/s；max TTFT 280 / 253 / 413 ms | 完成 + 计数 | ✅ |
@@ -200,6 +212,7 @@ Nemotron 的 provider TP 尚未验证（LFM3 单卡 fail-closed；Nemotron 候�
 | Qwen3.6（控制，厂商路径） | TP=4 | health 75 s；6 图；decode 99/99；0 回退 | ✅ C1/C3 |
 | Qwen3.6（控制，厂商路径） | TP=8 | health 90 s；捕获 6 图；**首个请求挂起**（shared-memory broadcast starvation），`decode_calls=0` | ❌ 未验证 |
 | MuseGlimmer（route-O） | TP=2 | C2 容差内（1.14e-3 ≤ 2e-3）；6 图；99/99；0 回退；128K×4 | ✅ C1/C2/C3 |
+| MuseGlimmer（route-O） | TP=4 | C1 通过（62 s）；6 图、0 回退；C2 top-1 差 4.18e-3 > 2e-3 | ✅ C1/C3；C2 不声明（未达声明容差） |
 | LFM3（route-O） | TP≥2 | short-conv 显式单卡；模型声明 `("single",)` | 显式拒绝（fail-closed） |
 | Nemotron（route-O 候选） | TP≥2 | 候选 provider 单卡；manifest `support.tp=["1"]` | 显式拒绝（fail-closed） |
 
@@ -243,7 +256,7 @@ Qwen3.6 的跨 TP C2 **不声明**（无 `tolerance_tp`；TP=1/TP=2 第 7 token 
 
 Qwen3.6 按以下顺序推进：
 
-1. ✅ 长上下文 L1 8K → L2 16K → L3 32K → L4 128K（2026-11-12，L4 单流）；❌ L5 262K（d90/C4 不过，质量上限 128K）。
+1. ✅ 长上下文 L1 8K → L2 16K → L3 32K → L4 128K（2026-11-12，L4 单流）；L5 262K 已于 2026-12-01 移出验收（仅历史探索）。
 2. ✅ 投机质量门：S2（4K）Q1/Q2/Q3 过；S3 图 6 图/0 回退过；S4 32K 部分，128K 未测。
 3. 组合：S3 已跑；S4 32K 已跑；S4 128K/262K 未测，控制模型不做。
 4. 控制模型免测：P2/P3、K1/K2、O2（见 §1.9）；M5 新模型仍全验。

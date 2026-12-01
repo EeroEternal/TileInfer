@@ -241,6 +241,29 @@ def test_arm_wraps_engine_args_once(tmp_path, monkeypatch):
     assert created["model_config"].endswith("checkpoint")
 
 
+def test_explicit_tp_plan_installs_in_a_process_without_engine_args(
+    tmp_path, vendor_env, monkeypatch
+):
+    """EngineCore/worker processes have no EngineArgs; the plan's axes are the only fact.
+
+    Regression: the runtime gate used to probe ``single`` in those processes and reject a
+    correct TP=2 plan, leaving the model config unregistered in every worker.
+    """
+    _spy_apply(monkeypatch)
+    model = _checkpoint(tmp_path, MUSE_GLIMMER.arch)
+    plan, report, manifest, env = autostart.plan_for_checkpoint(model, tp=2)
+    assert plan is not None and plan.parallel == ("tp",)
+    path = tmp_path / "tp2-plan.json"
+    plan.write(path)
+
+    monkeypatch.setenv(autostart.PLAN_ENV, str(path))
+    monkeypatch.setenv("TILEINFER_BRIDGE_IGNORE_VERSIONS", "1")
+    install_module._INSTALLED = False
+
+    assert install_module.install() is True
+    assert install_module.status()["plan_id"] == plan.plan_id
+
+
 def test_install_without_a_plan_arms_autostart(monkeypatch):
     armed: list = []
     monkeypatch.setattr(autostart, "arm", lambda: armed.append("arm") or {"armed": True})

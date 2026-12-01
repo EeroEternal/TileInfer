@@ -38,8 +38,8 @@ tileinfer/
 ├── __init__.py          # 版本 + 历史名字的懒加载 alias（research 缺失时给出明确错误）
 ├── contracts/           # 契约：capability、manifest、plan、gap
 ├── manifests/           # 每个模型一份声明；checkpoint 识别（arch/model_type）
-├── resolve/             # probe + 纯函数决策（vendor_first / tileinfer_first）
-├── providers/           # 缺口实现 + 统一 registry + flags
+├── resolve/             # probe + 纯函数决策（默认 tileinfer_first，vendor_first 可回退）
+├── providers/           # 缺口实现 + 已验证的性能替换 + 统一 registry + flags
 │   ├── capability/      #   能力级实现（moe.py、state/{mamba2,short_conv}.py）
 │   ├── candidates.py    #   candidate 声明（纯数据；当前 Nemotron 的 Mamba2/MoE）
 │   ├── vendor.py        #   声明：厂商默认

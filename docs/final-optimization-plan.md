@@ -1,7 +1,9 @@
 # TileInfer 最终结构优化方案
 
 > 日期：2026-11-20  
-> 状态：方案定稿；除 [README](../README.md) 重写外，本文中的代码迁移和行为修改均尚未实施。  
+> 状态：P0–P4 的代码迁移已实施（2026-11-20 至 2026-11-23）；P4 文档收口仍有欠账。
+> **2026-12-01 目标调整**：默认决策策略改为 `tileinfer_first`，允许对厂商已支持的能力做
+> 性能替换；准入见 [`extending.md`](extending.md) §3.0。本文其余结构结论仍然有效。
 > 审计基准：当前未提交工作树。执行前必须先基线化现有改动，不能把进行中的 registry 重构与目录迁移混为一批。  
 > 文档效力：本文取代旧 [development-plan](development-plan.md)；[structural-cleanup-plan](structural-cleanup-plan.md) 作为分析输入保留。
 

@@ -216,7 +216,7 @@ def install_config_gate(plan: Any) -> SeamResult:
     return SeamResult("config_gate", True, f"arch={plan.model.arch}")
 
 
-def install_impl_table(plan: Any) -> SeamResult:
+def install_impl_table(plan: Any, *, allow_unservable: bool = False) -> SeamResult:
     """Install the plan's non-vendor providers through the v3 ``impl_table`` seam.
 
     The plan is authoritative: no plan, no ``impl_table`` access point, or no non-vendor
@@ -228,7 +228,7 @@ def install_impl_table(plan: Any) -> SeamResult:
     try:
         from .impl_table import install as install_providers
 
-        report = install_providers(plan)
+        report = install_providers(plan, allow_unservable=allow_unservable)
     except Exception as exc:  # noqa: BLE001 - a failed provider must not aborts the bridge
         return SeamResult(
             "impl_table", False, f"provider table failed: {type(exc).__name__}: {exc}"
@@ -351,8 +351,18 @@ def install_op_audit(path: str) -> Dict[str, Any]:
     return report
 
 
-def install_all(plan: Any) -> Dict[str, Any]:
-    """Install the seams named by the plan.  Returns a report; never raises."""
+def install_all(plan: Any, *, allow_unservable: bool | None = None) -> Dict[str, Any]:
+    """Install the seams named by the plan.  Returns a report; never raises.
+
+    ``allow_unservable`` defaults to the plan's own explicit ``instrumentation.bringup``
+    marker.  This keeps normal plans on the fail-closed path without an ambient env switch;
+    an internal caller may still pass the argument explicitly.
+    """
+    if allow_unservable is None:
+        instrumentation = getattr(plan, "instrumentation", None)
+        allow_unservable = bool(
+            isinstance(instrumentation, dict) and instrumentation.get("bringup")
+        )
     report: Dict[str, Any] = {"seams": [], "ok": True}
     access = set(getattr(plan, "access_points", ()) or ())
     results = []
@@ -379,7 +389,7 @@ def install_all(plan: Any) -> Dict[str, Any]:
             )
         )
     elif "impl_table" in access:
-        results.append(install_impl_table(plan))
+        results.append(install_impl_table(plan, allow_unservable=allow_unservable))
     if "model_table" in access:
         results.append(install_model_table(plan))
     report["seams"] = [r.as_dict() for r in results]

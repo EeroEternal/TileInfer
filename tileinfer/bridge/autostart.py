@@ -91,7 +91,7 @@ def requires_layer(plan: Plan) -> bool:
 
 
 def _policy() -> str:
-    policy = (os.environ.get(POLICY_ENV) or "vendor_first").strip()
+    policy = (os.environ.get(POLICY_ENV) or "tileinfer_first").strip()
     if policy not in POLICIES:
         raise RuntimeError(
             f"TileInfer: unknown {POLICY_ENV}={policy!r}; known: {list(POLICIES)}"

@@ -6,18 +6,23 @@ reproducible and a regression bisectable.
 
 Policy
 ------
-``vendor_first`` (default): if vllm-ascend is installed and advertises a capability, use it.
-The vendor is the baseline, and a transparent layer that does not regress is worth more than
-a faster layer that cannot be compared.  A capability the vendor cannot supply is looked up
-in our own provider catalogue; if neither has it, it becomes a gap.
+``tileinfer_first`` (default): if a TileInfer provider for the capability is selectable
+(``status="default"``, covers this manifest, parallel-safe), use it even when the vendor also
+advertises the capability.  This is the performance goal: a provider may replace a working
+vendor implementation when its own end-to-end A/B evidence shows a win.  Only validated
+providers can be ``default``; an implementation that is still being measured stays a
+``candidate`` and never enters a normal plan.
 
-``tileinfer_first`` exists for A/B and for machines without a vendor platform; it is not the
-default because on Ascend it would trade a measured baseline for an unmeasured one.
+``vendor_first``: keep the vendor implementation where it exists, and fall back to ours only
+for a gap.  This is the A/B baseline arm and the escape hatch; it must keep working so the
+replacement can always be compared against, and rolled back to, the vendor path.
+
+A capability neither side supplies becomes a required gap.
 """
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..contracts.capabilities import Capability, parallel_supports
 from ..contracts.gaps import Gap, GapReport
@@ -33,7 +38,7 @@ from .probe import Environment
 from ..providers.global_ import GLOBAL_PROVIDERS
 from ..providers.registry import (
     candidate_providers,
-    global_provider,
+    global_providers,
     route_providers,
     vendor_provider,
 )
@@ -67,24 +72,84 @@ def _eligible_candidates(capability: Capability, manifest: ModelManifest, env: E
 POLICIES = ("vendor_first", "tileinfer_first")
 
 
-def _covers(provider, manifest: ModelManifest) -> bool:
-    """Honour the provider's symbolic `covers` constraints.
+_MISSING = object()
 
-    `state.linear` is shared by GDN and Mamba2.  Without this check a vendor GDN
-    provider is selected for a Mamba2 declaration just because both spell the same
-    capability.  Only ``ROUTING_COVER_KEYS`` are interpreted here; every other allowed key
-    is evidence metadata.  Keys outside ``COVER_KEYS`` are rejected when the provider is
-    validated, because an ignored typo silently widens the match.
+
+def _manifest_facts(manifest: ModelManifest) -> Dict[str, Any]:
+    """Facts a provider may use in ``covers``.  Keep this aligned with ``COVER_KEYS``.
+
+    Every value is a scalar or a set-like (``mixer``).  A key that is absent from this map
+    makes the provider fail closed: a shape-specific provider must never match a manifest
+    that cannot prove the shape.
+    """
+    attention = manifest.attention
+    facts: Dict[str, Any] = {
+        "mixer": manifest.mixer_kinds,
+        "model_type": manifest.model_type,
+        "head_dim": attention.head_dim,
+        "num_heads": attention.num_heads,
+        "num_kv_heads": attention.num_kv_heads,
+    }
+    if manifest.linear is not None:
+        facts["linear_head_k_dim"] = manifest.linear.head_k_dim
+        facts["linear_head_v_dim"] = manifest.linear.head_v_dim
+        facts["linear_num_v_heads"] = manifest.linear.num_v_heads
+    if manifest.state is not None:
+        facts["state_kernel"] = manifest.state.kernel
+    if manifest.mamba is not None:
+        facts["mamba_conv_kernel"] = manifest.mamba.conv_kernel
+    if manifest.moe is not None:
+        facts["moe_num_experts"] = manifest.moe.num_experts
+        facts["moe_top_k"] = manifest.moe.top_k
+    return facts
+
+
+def _covers(provider, manifest: ModelManifest) -> bool:
+    """Match a provider's symbolic ``covers`` against facts the manifest actually carries.
+
+    ``state.linear`` is shared by GDN and Mamba2, so a vendor GDN provider must not be
+    selected for a Mamba2 declaration.  Shape facts (head dims, expert counts, state kernel)
+    are matched the same way; an unknown fact fails closed instead of silently widening the
+    match.  Keys outside ``COVER_KEYS`` are rejected when the provider is validated.
     """
     if provider is None:
         return True
-    wanted_mixer = provider.covers.get("mixer")
-    if wanted_mixer is not None and wanted_mixer not in manifest.mixer_kinds:
-        return False
-    wanted_model = provider.covers.get("model_type")
-    if wanted_model is not None and wanted_model != manifest.model_type:
-        return False
+    facts = _manifest_facts(manifest)
+    for key, wanted in provider.covers.items():
+        actual = facts.get(key, _MISSING)
+        if actual is _MISSING or actual is None:
+            return False
+        if key == "mixer":
+            if wanted not in actual:
+                return False
+        elif isinstance(wanted, (list, tuple, set, frozenset)):
+            if actual not in wanted:
+                return False
+        elif actual != wanted:
+            return False
     return True
+
+
+def _pick_provider(providers, manifest: ModelManifest, env: Environment):
+    """Best matching provider: model-scope first, then priority, then name.
+
+    Model-scope wins because it is consumed inside a model that can only be used with that
+    model's implementation; a global provider is the fallback for every other declaration.
+    The remaining order is deterministic so two processes plan the same deployment.
+    """
+    matching = [
+        provider
+        for provider in providers
+        if _covers(provider, manifest) and _parallel_ok(provider, env)
+    ]
+    matching.sort(
+        key=lambda provider: (
+            0 if provider.scope == "model" else 1,
+            -provider.priority,
+            provider.name,
+        )
+    )
+    return matching[0] if matching else None
 
 
 def _parallel_ok(provider, env: Environment) -> bool:
@@ -111,18 +176,13 @@ def _select(
     for cap_name in manifest.required_capabilities:
         capability = Capability(cap_name)
         vendor = vendor_provider(capability)
-        ours = global_provider(capability)
-        # Model-scoped providers only exist for declarations that ship a model_impl.  A
-        # capability may have more than one model-scoped declaration, so match by covers.
-        if ours is None and manifest.model_impl:
-            ours = next(
-                (
-                    provider
-                    for provider in route_providers(capability)
-                    if _covers(provider, manifest)
-                ),
-                None,
-            )
+        # A capability can have several validated replacements; choose by covers, then by
+        # the deterministic model-scope/priority/name order.  Route-O providers only exist
+        # for declarations that ship a model_impl.
+        pool = list(global_providers(capability))
+        if manifest.model_impl:
+            pool.extend(route_providers(capability))
+        ours = _pick_provider(pool, manifest, env)
         if ours is not None and ours.scope == "model" and not manifest.model_impl:
             ours = None
         order = ("vendor", "tileinfer") if policy == "vendor_first" else ("tileinfer", "vendor")
@@ -261,7 +321,7 @@ def _select(
 def decide(
     manifest: ModelManifest,
     env: Environment,
-    policy: str = "vendor_first",
+    policy: str = "tileinfer_first",
     allow_candidates: bool = False,
 ) -> Tuple[Plan, GapReport]:
     """Compute the plan and the gap report from one declaration.

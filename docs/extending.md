@@ -55,31 +55,70 @@
 
 ## 3. 扩展点 B：实现提供者
 
-### 3.0 只补缺口
+### 3.0 缺口与性能替换
 
-**提供者存在的唯一理由是"厂商这条能力用不了"。** 判据不是"我们能不能更快"，而是：
+提供者有两个合法来源：
 
-> 厂商这条路径**能跑、能跑对、能上图**吗？三者都满足 → 选厂商，不写提供者。
+1. **缺口**：厂商这条能力用不了（缺失 / 子集 / 不合格 / 不可图）。
+2. **性能替换**：厂商能跑、能跑对、能上图，但我们有同窗口端到端 A/B 证据表明自己的实现更快。
 
-再写一遍厂商已经做好的事，就是把别人的活重做一遍——v2 用 TPOT 2.53× 付过这笔账。
-所以 `providers/` 的规模应该随**厂商缺口数**增长，而不是随"能部署的模型数"增长。
-一个直接的自检：**如果某条 provider 的删除条件是"永远不删"，那它多半根本不该存在**
-（参考实现 / oracle 例外，它们本来就不进默认路径）。
+第 2 类自 2026-12-01 起明确允许。它不改变分层：仍然由 manifest 声明需求、`resolve` 选实现、
+`bridge` 安装；变的只是"选谁"的默认策略和准入证据。
 
-缺口有四种形态，只有前三种由本层补：
+**默认策略是 `tileinfer_first`**：某能力存在 `status="default"` 的自研 provider，且 `covers`
+匹配、并行轴满足时，选它；否则选厂商。`vendor_first` 保留为 A/B 基线臂和回退路径，任何时候
+都必须可用（`TILEINFER_POLICY=vendor_first` 或 `tileinfer plan build --policy vendor_first`）。
 
-| 缺口 | 表现 | 谁补 |
+**性能替换的准入（缺一不可）**：
+
+| 门 | 要求 |
+|---|---|
+| C1 | 真实权重能起服务并返回完整输出 |
+| C2 | 与厂商同配置教师强制 top-1/top-5 rank 一致；容差写进 manifest |
+| C3 | 图捕获 > 0、回退 = 0；`graph_safe=true` 必须是实测，不是"形状上可图" |
+| C4 | 同一窗口、同机同参、两臂都能部署的**端到端**配对 A/B，至少 4 对；达到声明阈值（默认 ≥1.03），不许用 op 级/kernel 级比值外推 |
+| 生命周期 | 先 `status="candidate"`，`evidence_level` 最多到 device-c3；C4 通过后才升 `default` |
+| 回退 | `providers/vendor.py` 的条目永不删除；策略可一键切回 `vendor_first` |
+
+**选择规则（2026-12-01 修复，`GLOBAL_PROVIDERS` + `covers`）**：
+
+1. **一个 capability 可以有多条 global default**。`GLOBAL_PROVIDERS` 以 provider name 为键；
+   `global_providers(capability)` 返回该能力的全部可选中实现。选择顺序是
+   **model scope 优先 → `priority` 降序 → name 升序**，因此不同模型/形状的实现可以并存，
+   不需要在实现里写模型名分支。
+2. **`covers` 的每个键都参与匹配，且只允许 manifest 真正携带的事实**：
+   `model_type`、`mixer`、`head_dim`、`num_heads`、`num_kv_heads`、`linear_head_k_dim`、
+   `linear_head_v_dim`、`linear_num_v_heads`、`state_kernel`、`mamba_conv_kernel`、
+   `moe_num_experts`、`moe_top_k`。manifest 没有该事实时 **fail closed**（不匹配），
+   未知键在 `ProviderSpec` 构造时直接拒绝。这样只支持部分形状/精度的实现不会漏到别的模型。
+3. 新增事实时同时改 `COVER_KEYS`、`resolve.decide._manifest_facts` 和一条选择测试；不允许
+   只加键不改匹配，否则又会退化成“声明了但不生效”。
+
+**明确禁止**：
+
+- 用单算子比值替代端到端 A/B。v2 的证据就是反例：某卷积内核孤立 42.5×，端到端 0.995；
+- 没有 C2/C3 就进默认路径；
+- 为替换而复制厂商的平台层、worker、KV、图捕获（非目标不变）；
+- 在请求热路径上做选择或编译。
+
+**删除条件**：性能型 provider 的 `delete_when` 不是"永远不删"，而是"厂商追平/反超，或自研实现
+不再赢得配对 A/B，或维护成本超过收益"。缺口型 provider 仍是"厂商补齐就删"。
+
+缺口有四种形态，前三种由本层补；性能替换是第五种触发，不是"缺口"：
+
+| 触发 | 表现 | 谁补 |
 |---|---|---|
 | **缺失** | 厂商根本没有这条实现 | L4 提供者 |
 | **子集** | 厂商有实现，但目标形状 / 精度 / 头维度不支持 | L4 提供者（可只覆盖这个子集） |
 | **不合格** | 厂商能跑，但该形状数值不对 | L4 提供者（正确性优先于速度） |
 | **不可图** | 厂商能跑对，但该路径无法图捕获 | bridge 的接入点，**不是**提供者 |
+| **可优化** | 厂商能跑对，但有可测量的端到端瓶颈 | L4 提供者（性能替换，按上面的准入） |
 
 **它是什么**：一个能力契约的一条实现。三条来源：自研、引入（带来源与许可）、参考实现。
 "厂商原生"不是本层的来源——它是决策层可以直接选的条目（`providers/vendor.py`），
 进计划表，不进 `providers/`。
 
-**能力不是算子。** 8 个 capability 是**契约粒度**，一个能力可以覆盖一组算子：`attention.linear`
+**能力不是算子。** 9 个 capability 是**契约粒度**，一个能力可以覆盖一组算子：`attention.linear`
 覆盖 GDN 的 chunk / recurrent 两条路径，底层涉及 conv / gating / kkt / wu / solve_tril /
 delta_h 一组算子（状态读写归 `state.linear`）。能力→算子的绑定分两段：`ProviderSpec.impl`
 给出实现位置（类路径或模块），`covers` 给出覆盖范围；真正写进引擎的落点由接入点决定——
@@ -159,7 +198,7 @@ compat hook、seam 都返回 `InstallResult(ok/installed/skipped/failed/detail)`
 
 | 声明 | 用途 | 没有基线时怎么填 |
 |---|---|---|
-| 覆盖范围（形状符号、精度、头部维度等） | 决策层只用 `mixer`/`model_type` 两个路由键（GDN vs Mamba2、模型限定）；其余键是证据元数据，不参与路由。键名是**闭集**：`COVER_KEYS` 之外的键在 ProviderSpec 构造时直接报错 | 同左 |
+| 覆盖范围（形状符号、精度、头部维度等） | `covers` 的每个键都参与匹配（`model_type` / `mixer` / head dim / state kernel / MoE 规模等）；manifest 缺该事实时 fail closed，`COVER_KEYS` 之外的键在 ProviderSpec 构造时直接报错 | 同左 |
 | 能否上图 | 不能上图的能力不能进稳态默认路径 | 同左 |
 | 并行度（支持哪些切分） | 现在只有单卡，但字段要留 | 同左 |
 | 证据编号 | **没有证据不许进默认路径**；有基线时证据里带同一窗口的比值 | 绝对数 + 与参考实现逐位/容差一致的记录 |

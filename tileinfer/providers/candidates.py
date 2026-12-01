@@ -1,8 +1,8 @@
 """Candidate declarations: providers with evidence but no target real-weight C1/C2 yet.
 
 Data only - the implementations live under ``capability/``.  A candidate is keyed by its
-capability and constrained by ``covers`` (here ``mixer`` / ``model_type`` / activation); it is
-never a selectable default until its evidence is upgraded.
+capability and constrained by ``covers`` (every key is a manifest fact the decision actually
+matches); it is never a selectable default until its evidence is upgraded.
 
 The entries here are **candidates**, not defaults.  They exist because vllm-ascend has
 no Mamba2 SSD/state implementation and its non-gated relu2 expert MLP is rejected at the
@@ -45,7 +45,7 @@ NEMOTRON_MOE = ProviderSpec(
     impl="tileinfer.providers.capability.moe",
     source="tileinfer",
     graphable=True,
-    covers={"model_type": "nemotron_h", "activation": "relu2_no_mul", "is_act_and_mul": False},
+    covers={"model_type": "nemotron_h"},
     measured_ratio=None,
     evidence="m5-nemotron-mamba2-ops",
     delete_when=(
@@ -53,7 +53,9 @@ NEMOTRON_MOE = ProviderSpec(
     ),
     notes=(
         "candidate, not a default: the torch fused_experts path and the Ascend non-gated "
-        "hook are implemented and CPU-tested; target real-weight C2 is pending"
+        "hook are implemented and CPU-tested; target real-weight C2 is pending.  The "
+        "non-gated relu2 MLP (is_act_and_mul=False) is a model-family fact, recorded here "
+        "rather than as an unmatchable cover key."
     ),
     status="candidate",
     scope="global",

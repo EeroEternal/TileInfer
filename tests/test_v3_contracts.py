@@ -11,6 +11,8 @@ import pathlib
 import subprocess
 import sys
 
+from dataclasses import replace
+
 import pytest
 
 from tileinfer.contracts.capabilities import CAPABILITIES, Capability, ProviderSpec
@@ -50,6 +52,31 @@ def test_nine_capabilities_and_their_order_is_stable() -> None:
         "state.linear",
         "quant.verify",
     ]
+
+
+def test_qwen_c2_sample_declares_its_chat_endpoint() -> None:
+    sample = QWEN3_6.benchmark
+    assert sample["api"] == "chat"
+    assert sample["messages"] == [{"role": "user", "content": "The capital of France is"}]
+    # The raw prompt is kept for humans, but the token-level sample is the chat one.
+    assert sample["prompt"] == "The capital of France is"
+
+
+def test_benchmark_api_requires_the_matching_payload() -> None:
+    with pytest.raises(ValueError, match="chat benchmark sample needs"):
+        replace(QWEN3_6, benchmark={"api": "chat"}).validate()
+    with pytest.raises(ValueError, match="completion benchmark sample needs"):
+        replace(QWEN3_6, benchmark={"api": "completion"}).validate()
+    with pytest.raises(ValueError, match="benchmark api must be"):
+        replace(QWEN3_6, benchmark={"api": "messages", "prompt": "x"}).validate()
+
+
+def test_muse_tp_tolerance_is_scoped_to_verified_tp() -> None:
+    from tileinfer.manifests.muse_glimmer import MUSE_GLIMMER
+
+    tp = MUSE_GLIMMER.benchmark["tolerance_tp"]
+    assert tp["verified_tp"] == [2]
+    assert tp["top1_logprob"] == 0.002
 
 
 def test_qwen36_declaration_matches_the_checkpoint_facts() -> None:
@@ -153,6 +180,36 @@ def test_policy_is_closed() -> None:
         decide(QWEN3_6, _vendor_env(), policy="fastest")
 
 
+def test_default_policy_prefers_a_validated_provider_over_the_vendor(monkeypatch) -> None:
+    """The goal: ours wins once it is selectable; vendor_first stays the A/B baseline."""
+    from tileinfer.providers.global_ import GLOBAL_PROVIDERS
+
+    ours = ProviderSpec(
+        capability=Capability.MOE_ROUTED,
+        name="tileinfer.test_moe",
+        impl="tileinfer.providers.capability.moe",
+        source="tileinfer",
+        graphable=True,
+        measured_ratio=1.05,
+        evidence="benchmarks/test-performance-ab",
+        delete_when="vendor catches up or ours stops winning the paired A/B",
+        status="default",
+        install="impl_table",
+        evidence_level="device-c4",
+    )
+    monkeypatch.setitem(GLOBAL_PROVIDERS, ours.name, ours)
+
+    plan, report = decide(QWEN3_6, _vendor_env())
+    moe = next(s for s in plan.selections if s.capability == "moe.routed")
+    assert moe.source == "tileinfer"
+    assert moe.provider == "tileinfer.test_moe"
+    assert report.servable is True
+    assert "impl_table" in plan.access_points
+
+    baseline, _ = decide(QWEN3_6, _vendor_env(), policy="vendor_first")
+    assert next(s for s in baseline.selections if s.capability == "moe.routed").source == "vendor"
+
+
 def test_plan_round_trips_and_its_id_is_content_addressed() -> None:
     plan, _ = decide(QWEN3_6, _vendor_env())
     data = plan.as_dict()
@@ -169,6 +226,20 @@ def test_plan_round_trips_and_its_id_is_content_addressed() -> None:
         fallback_policy=plan.fallback_policy,
     )
     assert plan2.plan_id == plan.plan_id
+
+
+def test_plan_id_ignores_the_human_reason_but_not_the_selection() -> None:
+    plan, _ = decide(QWEN3_6, _vendor_env())
+    data = plan.as_dict()
+    data["selections"] = [{**item, "reason": "a different explanation"} for item in data["selections"]]
+    data["plan_id"] = ""
+    same = Plan.from_dict(data)
+    assert same.plan_id == plan.plan_id
+
+    data2 = plan.as_dict()
+    data2["selections"][0]["impl"] = "tileinfer.providers.capability.moe"
+    data2["plan_id"] = ""
+    assert Plan.from_dict(data2).plan_id != plan.plan_id
 
 
 def test_plan_rejects_unknown_keys_unknown_access_points_and_duplicates() -> None:

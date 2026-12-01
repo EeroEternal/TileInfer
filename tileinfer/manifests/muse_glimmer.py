@@ -62,6 +62,7 @@ MUSE_GLIMMER = ModelManifest(
         Capability.SAMPLING_TOPK.value,
     ),
     benchmark={
+        "api": "completion",
         "prompt": "The capital of France is",
         "max_tokens": 1,
         "temperature": 0.0,
@@ -80,6 +81,10 @@ MUSE_GLIMMER = ModelManifest(
             "token_set": "exact",
         },
         "tolerance_tp": {
+            # C2 is declared for TP=2 only.  TP=4 was measured on 2026-12-01: token set
+            # exact, top-1 diff 4.18e-3, which is outside this tolerance.  TP=4 is therefore
+            # C1/C3 only until a wider, separately justified tolerance is recorded.
+            "verified_tp": [2],
             "top1_logprob": 0.002,
             "top5_max_logprob": 0.1,
             "token_set": "exact",

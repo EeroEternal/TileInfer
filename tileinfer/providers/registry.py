@@ -73,9 +73,27 @@ def _default(spec: ProviderSpec | None) -> ProviderSpec | None:
     return spec if spec is not None and spec.status == "default" else None
 
 
+def global_providers(capability: Capability) -> Tuple[ProviderSpec, ...]:
+    """Every selectable global default for a capability, in declaration order.
+
+    A capability may need more than one replacement (one per model family or shape).  The
+    caller filters by ``covers``/parallelism and applies the documented tie-break.
+    """
+    return tuple(
+        spec
+        for spec in GLOBAL_PROVIDERS.values()
+        if spec.capability is capability and spec.status == "default"
+    )
+
+
 def global_provider(capability: Capability) -> ProviderSpec | None:
-    """The selectable global default; a candidate in the table is not a default."""
-    return _default(GLOBAL_PROVIDERS.get(capability))
+    """Compatibility helper: the highest-priority selectable global default.
+
+    Callers that select for a concrete manifest must use :func:`global_providers` plus
+    ``covers``; returning one entry here cannot know which model is being planned.
+    """
+    candidates = sorted(global_providers(capability), key=lambda spec: (-spec.priority, spec.name))
+    return candidates[0] if candidates else None
 
 
 def vendor_provider(capability: Capability) -> ProviderSpec | None:

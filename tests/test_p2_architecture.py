@@ -32,7 +32,7 @@ def test_registry_sees_all_origins_and_runtime_global_entries(monkeypatch) -> No
         graphable=False,
         evidence="test",
     )
-    monkeypatch.setitem(GLOBAL_PROVIDERS, Capability.NORM_RMS, test_spec)
+    monkeypatch.setitem(GLOBAL_PROVIDERS, test_spec.name, test_spec)
     assert find_provider("tileinfer.test_global") is test_spec
     origins = {record.origin for record in records_for(Capability.STATE_LINEAR)}
     assert {"vendor", "route_o", "candidate"} <= origins

@@ -155,7 +155,7 @@ def install() -> bool:
                     _STATUS["autostart"].get("detail"),
                 )
                 return False
-            return apply_plan(plan, source=source, axes=_plan_axes())
+            return apply_plan(plan, source=source, axes=_plan_axes(plan))
         except Exception as exc:  # entry points must never raise: upstream catches imports only
             _STATUS["skipped"] = f"{type(exc).__name__}: {exc}"
             logger.exception("TileInfer v3 bridge failed to install; vendor path continues")
@@ -164,9 +164,19 @@ def install() -> bool:
             return False
 
 
-def _plan_axes():
+def _plan_axes(plan: Optional[Plan] = None):
+    """Live sharding axes for the runtime gate, or the plan's own axes.
+
+    A process that loads an explicit plan (EngineCore, a worker) often has no engine
+    arguments to probe: it would report ``("single",)`` even when the deployment is TP=2 and
+    reject a correct plan.  The plan's recorded axes are the only fact available before
+    ``VllmConfig`` exists; ``autostart.verify_final_config`` re-checks the *real* config
+    after it is built, so trusting the plan here does not hide a mismatch.
+    """
     if os.environ.get("TILEINFER_BRIDGE_IGNORE_PARALLEL"):
         return None
+    if plan is not None and plan.parallel:
+        return tuple(plan.parallel)
     try:
         from ..resolve.probe import probe
 
@@ -218,6 +228,8 @@ def apply_plan(plan: Plan, *, source: str, axes=None) -> bool:
         int(instrumentation.get("dump_every_decode_steps", 500)),
     )
 
+    # A plan built explicitly for candidate bring-up carries its own marker; the seam
+    # reads it and still keeps the normal (no marker) path fail-closed.
     report = seams.install_all(plan)
     _STATUS["seams"] = report["seams"]
 

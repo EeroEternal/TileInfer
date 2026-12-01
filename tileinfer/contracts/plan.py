@@ -200,7 +200,13 @@ class Plan:
             "schema_version": self.schema_version,
             "model": self.model.as_dict(),
             "versions": self.versions.as_dict(),
-            "selections": [s.as_dict() for s in self.selections],
+            # ``reason`` is prose for humans and includes the policy name.  It is audit
+            # metadata, not deployment identity: two plans that install the same providers
+            # must keep the same id when only the explanation (or the default policy) changed.
+            "selections": [
+                {key: value for key, value in s.as_dict().items() if key != "reason"}
+                for s in self.selections
+            ],
             "access_points": sorted(self.access_points),
             "fallback_policy": self.fallback_policy,
             "model_impl": self.model_impl,

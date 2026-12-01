@@ -184,30 +184,54 @@ class InstallAction:
         return {"kind": self.kind, "actor": self.actor, "hook": self.hook}
 
 
-#: Closed vocabulary for ``ProviderSpec.covers``.  ``ROUTING_COVER_KEYS`` are interpreted by
-#: the decision; the rest are evidence metadata that the decision deliberately ignores.  Any
-#: key outside this set is a typo, and a typo here is dangerous: an unrecognised key silently
-#: stops constraining a provider, so a Mamba2 declaration could select a GDN provider.
-ROUTING_COVER_KEYS = frozenset({"mixer", "model_type"})
-COVER_KEYS = ROUTING_COVER_KEYS | frozenset(
-    {"kernel", "dtype", "layout", "activation", "is_act_and_mul"}
+#: Closed vocabulary for ``ProviderSpec.covers``.  Every key here is a fact the manifest
+#: actually carries and every key is interpreted by the decision; there is no second class
+#: of "evidence metadata" that a provider might mistake for a constraint.  A typo is rejected
+#: at declaration time, and a fact the manifest does not carry fails the match closed.
+#:
+#: Shape/provider families use the same vocabulary so a performance replacement can be
+#: constrained without hard-coding model names in the implementation.
+ROUTING_COVER_KEYS = frozenset(
+    {
+        "mixer",
+        "model_type",
+        "head_dim",
+        "num_heads",
+        "num_kv_heads",
+        "linear_head_k_dim",
+        "linear_head_v_dim",
+        "linear_num_v_heads",
+        "state_kernel",
+        "mamba_conv_kernel",
+        "moe_num_experts",
+        "moe_top_k",
+    }
 )
+#: One vocabulary: anything accepted here must be matched by ``resolve.decide._covers``.
+COVER_KEYS = ROUTING_COVER_KEYS
 
 
 @dataclass(frozen=True)
 class ProviderSpec:
     """A provider's declaration (L4).  Five fields are mandatory by project rule.
 
-    A provider exists only for a gap the vendor cannot serve (``docs/extending.md`` §3.0):
-    when the vendor runs the capability correctly and graphably, the decision selects the
-    vendor entry and no provider is written at all.  ``covers`` is symbolic on purpose: a
-    provider says which shapes/precisions it handles (``{"head_dim": 256, "dtype":
-    ["bf16"]}``), never a concrete tensor.  ``measured_ratio`` is the speed ratio against the
-    arm this provider replaces - the vendor path, or the vendor's own fallback - and it only
-    exists when that arm runs at all.  When the vendor cannot deploy the capability there is
-    nothing to divide by: ``measured_ratio`` stays ``None`` and ``evidence`` carries the
-    absolute numbers plus the reference-implementation agreement instead.  Evidence is
-    mandatory either way; a provider without one is a candidate, never a default.
+    A provider has two legitimate origins (``docs/extending.md`` §3.0): it fills a capability
+    the vendor cannot serve, or it replaces a working vendor implementation with a faster one
+    that passed the same-window end-to-end A/B gate.  The second kind is the performance goal
+    and is preferred by the default ``tileinfer_first`` policy once it is ``default``; while
+    it is still being measured it stays ``candidate`` and never enters a normal plan.
+
+    ``covers`` is symbolic on purpose: a provider says which manifest facts it handles
+    (``{"mixer": "mamba2", "head_dim": 128}``), never a concrete tensor.  Every key is both
+    accepted and matched (``resolve.decide._covers``); a fact the manifest does not carry
+    fails the match closed, so a shape-specific provider cannot leak into an unrelated model.
+    ``measured_ratio``
+    is the speed ratio against the arm this provider replaces - the vendor path, or the
+    vendor's own fallback - and it only exists when that arm runs at all.  When the vendor
+    cannot deploy the capability there is nothing to divide by: ``measured_ratio`` stays
+    ``None`` and ``evidence`` carries the absolute numbers plus the reference-implementation
+    agreement instead.  Evidence is mandatory either way; a provider without one is a
+    candidate, never a default.
 
     ``source`` still accepts ``vendor`` because the same shape describes the vendor entries
     in the plan table (``providers/vendor.py``); those are *selections*, not providers in
@@ -221,13 +245,18 @@ class ProviderSpec:
     graphable: bool
     covers: Mapping[str, Any] = field(default_factory=dict)
     parallel: Tuple[str, ...] = ("single",)
+    #: Deterministic tie-break when several global defaults for the same capability match.
+    #: Higher wins; equal priorities fall back to the provider name.  Disjoint ``covers``
+    #: normally make this irrelevant, but it keeps selection stable when two replacements
+    #: overlap during a rollout.
+    priority: int = 0
     measured_ratio: Optional[float] = None
     evidence: str = ""
     delete_when: str = ""
     notes: str = ""
     #: Selection lifecycle.  ``candidate`` may only enter a plan through an explicit
     #: bring-up (``allow_candidates``) and keeps the plan unservable; ``default`` is eligible
-    #: for normal vendor-first selection.
+    #: for normal selection under either policy.
     status: str = "default"
     #: Where the declaration applies.  ``global`` is the aspect/state provider table;
     #: ``model`` only applies when the declaration ships a ``model_impl`` and consumes the
@@ -268,6 +297,8 @@ class ProviderSpec:
             raise ValueError(f"unknown provider status {self.status!r}")
         if self.scope not in {"global", "model"}:
             raise ValueError(f"unknown provider scope {self.scope!r}")
+        if not isinstance(self.priority, int):
+            raise ValueError(f"provider {self.name!r} priority must be an int")
         if self.install not in {"impl_table", "model_impl", "vendor_hook"}:
             raise ValueError(f"unknown provider install mode {self.install!r}")
         for action in self.install_actions:
@@ -305,6 +336,7 @@ class ProviderSpec:
             "graphable": self.graphable,
             "covers": dict(self.covers),
             "parallel": list(self.parallel),
+            "priority": self.priority,
             "measured_ratio": self.measured_ratio,
             "evidence": self.evidence,
             "delete_when": self.delete_when,

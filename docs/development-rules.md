@@ -133,8 +133,9 @@ capability/    providers/capability/moe.py、capability/state/{mamba2,short_conv
 candidates.py  candidate 声明（纯数据；当前是 Nemotron 的 Mamba2/MoE）
 ```
 
-不要建 `providers/models/<family>/`：provider 是能力缺口的实现，同一个能力可以被多个模型
-声明；按模型族分会制造大量一次性目录和重复实现，而且 registry 根本不会按模型族查询。
+不要建 `providers/models/<family>/`：provider 是能力缺口或已验证性能替换的实现，同一个能力
+可以被多个模型声明；按模型族分会制造大量一次性目录和重复实现，而且 registry 根本不会按模型
+族查询。性能替换必须先以 `candidate` 过 C1–C4 和端到端配对 A/B，再升 `default`。
 模型专属的运行时/适配在 `bridge/models/<arch>.py`，不在 provider 层。
 
 四类来源仍然存在，但只由 registry 解释：
@@ -155,8 +156,9 @@ candidate providers/candidates.py
 | `capability` | 来自封闭的 `Capability` 枚举 |
 | `name` | 全局唯一，`tileinfer.*` |
 | `impl` | 实际实现路径 |
-| `covers` | `mixer` / `model_type` / shape 等匹配条件 |
+| `covers` | 每个键都必须被决策匹配：`model_type` / `mixer` / `head_dim` / `num_heads` / `num_kv_heads` / `linear_*` / `state_kernel` / `mamba_conv_kernel` / `moe_*`；manifest 缺该事实时 fail closed，未知键构造即拒绝（见 [`extending.md`](extending.md) §3.0） |
 | `status` | `default` 或 `candidate` |
+| `priority` | 同一 capability 多条 default 时的确定性排序（高者先；同值按 name） |
 | `scope` | `global` 或 `model` |
 | `install_actions` | 一个或多个安装动作 |
 | `parallel` | 已验证的并行轴 |
@@ -185,8 +187,11 @@ InstallAction("model_call")
 
 - `status=candidate` 只能通过显式 bring-up 进入计划，计划必须保持 `servable=false`；
 - `status=default` 才能在正常计划中被选中；
+- 性能替换从 `candidate` 开始；只有 C1–C4 和同窗口端到端 A/B 正收益后才升 `default`，
+  并填写 `measured_ratio` / `evidence`；没有证据就回退厂商；
 - `scope=model` 只对声明了 `model_impl` 的模型生效；
-- 不允许把模型作用域 provider 放进全局默认表。
+- 不允许把模型作用域 provider 放进全局默认表；
+- `providers/vendor.py` 的基线条目永不删除，`vendor_first` 必须始终可跑。
 
 ## 6. 安装结果与失败语义
 

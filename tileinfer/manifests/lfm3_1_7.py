@@ -71,6 +71,7 @@ LFM3_1_7 = ModelManifest(
         Capability.QUANT_VERIFY.value,
     ),
     benchmark={
+        "api": "completion",
         "prompt": "The capital of France is",
         "max_tokens": 16,
         "temperature": 0.0,

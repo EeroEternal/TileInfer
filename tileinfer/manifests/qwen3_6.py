@@ -70,6 +70,10 @@ QWEN3_6 = ModelManifest(
         )
     ),
     benchmark={
+        # The frozen sample was recorded through /v1/chat/completions: the first token
+        # depends on the chat template, so a raw completion prompt is a different C2 case.
+        "api": "chat",
+        "messages": [{"role": "user", "content": "The capital of France is"}],
         "prompt": "The capital of France is",
         "max_tokens": 16,
         "temperature": 0.0,

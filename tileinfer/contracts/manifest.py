@@ -373,6 +373,14 @@ class ModelManifest:
             raise ValueError("a manifest must declare at least one required capability")
         if self.quantization not in {"none", "fp8", "fp4", "w4a8"}:
             raise ValueError(f"unknown quantization scheme {self.quantization!r}")
+        if self.benchmark:
+            api = self.benchmark.get("api", "completion")
+            if api not in {"completion", "chat"}:
+                raise ValueError(f"benchmark api must be completion|chat, got {api!r}")
+            if api == "chat" and not self.benchmark.get("messages"):
+                raise ValueError("a chat benchmark sample needs benchmark.messages")
+            if api == "completion" and not self.benchmark.get("prompt"):
+                raise ValueError("a completion benchmark sample needs benchmark.prompt")
         # A declaration may ship before its C2 sample is captured; it then cannot be used for
         # numeric acceptance, but it can still drive deployment (this is how a brand-new model
         # is onboarded).  A partially filled sample is an error, never a silent pass.

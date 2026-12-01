@@ -454,7 +454,7 @@ def test_a_mamba2_provider_with_the_right_covers_can_fill_state_linear(monkeypat
         evidence="unit-test-only",
         delete_when="vendor Mamba2 state lands",
     )
-    monkeypatch.setitem(TILEINFER_PROVIDERS, Capability.STATE_LINEAR, provider)
+    monkeypatch.setitem(TILEINFER_PROVIDERS, provider.name, provider)
     plan, report = decide(NEMOTRON_3_5_DRAFT, env, policy="vendor_first")
     selected = plan.selection(Capability.STATE_LINEAR.value)
     assert selected is not None
@@ -598,7 +598,10 @@ def test_mamba2_candidate_provider_is_declared_but_not_a_default() -> None:
     assert MAMBA2_STATE.measured_ratio is None
     assert "m5-nemotron-mamba2-ops" == MAMBA2_STATE.evidence
     assert MAMBA2_STATE in CANDIDATE_PROVIDERS
-    assert Capability.STATE_LINEAR not in TILEINFER_PROVIDERS
+    assert not any(
+        spec.capability is Capability.STATE_LINEAR and spec.status == "default"
+        for spec in TILEINFER_PROVIDERS.values()
+    )
 
 
 def test_state_linear_gap_reports_the_implemented_candidate() -> None:
