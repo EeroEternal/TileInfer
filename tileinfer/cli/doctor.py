@@ -274,6 +274,49 @@ def _check_bridge(report: Report, plan: Optional[Any]) -> None:
         report.add("bridge", FAIL, f"{type(exc).__name__}: {exc}")
 
 
+def _check_kernel_cache(report: Report) -> None:
+    """Verify the prewarmed kernel manifest when this deployment ships one."""
+    manifest = os.environ.get("TILEINFER_KERNEL_MANIFEST", "").strip()
+    cache_root = os.environ.get("TILELANG_CACHE_DIR", "").strip()
+    if not manifest:
+        if not cache_root:
+            report.add("kernel_cache", SKIP, "no TILELANG_CACHE_DIR / TILEINFER_KERNEL_MANIFEST")
+            return
+        manifest = str(pathlib.Path(cache_root) / ".tileinfer-prebuilt.manifest.json")
+    path = pathlib.Path(manifest)
+    if not path.is_file():
+        report.add("kernel_cache", SKIP, f"no prewarm manifest at {path}")
+        return
+    try:
+        from ..prewarm_cache import CacheIndex, CacheRoot
+
+        data = json.loads(path.read_text(encoding="utf-8"))
+        root = str(data.get("root") or cache_root)
+        keys = [str(key) for key in data.get("keys", [])]
+        if not root or not keys:
+            report.add("kernel_cache", FAIL, f"{path} has no root/keys")
+            return
+        if not CacheRoot(root).probe():
+            report.add("kernel_cache", FAIL, f"cache root {root} is not writable/readable")
+            return
+        missing = CacheIndex(root).verify(keys)
+        if missing:
+            report.add(
+                "kernel_cache",
+                FAIL,
+                f"{len(missing)}/{len(keys)} prewarmed variants missing from {root} "
+                f"(generation={data.get('generation')})",
+            )
+        else:
+            report.add(
+                "kernel_cache",
+                PASS,
+                f"{len(keys)} variants generation={data.get('generation')} ({root})",
+            )
+    except Exception as exc:
+        report.add("kernel_cache", FAIL, f"{type(exc).__name__}: {exc}")
+
+
 def _check_metrics(report: Report, path: Optional[str] = None) -> None:
     path = path or os.environ.get("TILEINFER_METRICS_PATH", "/tmp/tileinfer-v3-metrics.json")
     if not os.path.exists(path):
@@ -307,6 +350,7 @@ def _collect(report: Report, metrics_path: str) -> None:
     _check_hccl_rootinfo(report)
     _check_imports(report)
     _check_bridge(report, plan)
+    _check_kernel_cache(report)
     _check_metrics(report, metrics_path)
 
 
