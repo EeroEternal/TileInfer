@@ -7,7 +7,6 @@
 > 最后核对：**2026-11-19 17:30**，Muse TP=2 的 C4 与 128K×图收口（vendor-absent 在役）；
 > 多卡交付增量（模型级并行门、跨 TP C2 口径、Qwen TP=4、HCCL rootinfo 预检）；
 > 单卡/双卡 Ascend950PR，CANN 9.3.0。
-> 多卡交付边界见 [`notes/multicard-deliverable-20261118.md`](notes/multicard-deliverable-20261118.md)。
 >
 > **2026-11-19 适配层统一重构**：provider 统一 registry、安装结果统一 `InstallResult`、
 > plan 记录 mechanisms/hooks、install/doctor 共用 runtime gate、`support` 改为受校验的
@@ -143,7 +142,7 @@ v2 自带平台层的形态，v3 不再走那条路。本页 §1 的 v3 数字�
 | **TPOT / 首字** | v3 M1：单流 0.907–1.016× / 0.999–1.001×；4K 1.000× / 0.999×；长上下文 8K/16K/32K：TTFT 1.008–1.011×、TPOT 0.999–1.002× | 门已过（本机、本参数） |
 | **长上下文** | **L1–L4 已过**（8K/16K/32K/128K；128K 单流，3/3 needle 逐 token 同，峰值 HBM 107,374 MB）；**L5 262K 不过**：d90 两臂 256 token、v3 500 token 均未答出、C4 TPOT 1.1019×/吞吐 0.9076×。当前 33K/4 用于投机/并发，128K 需 `max-num-seqs=1`。证据见 [`notes/m1-long-context.md`](notes/m1-long-context.md) | 实际质量上限 128K；262K 不声明支持 |
 | **量化** | 只做 bf16 | 未验证组合一律不声明支持 |
-| **TP / EP / 多卡** | **Phase 0 + 模型级并行门（2026-11-18）**：环境探测 tp/ep/dp/pp、plan 记录并行、provider 与 **route-O 模型**都按 `parallel` fail-closed（`ModelManifest.parallel` 只对自带模型实现生效，厂商模型不受阻）、`doctor` 有 parallel 与 HCCL rootinfo 门。已验：Qwen3.6 **TP=2/4** 的 C1/C3（6 图、命中 15/15 与 99/99、0 回退），跨 TP C2 **不声明**（无 `tolerance_tp`，第 7 token 分叉）；**TP=8 首个请求挂起（未验证）**；**MuseGlimmer TP=2** 的 C1–C4（C2 1.14e-3 ≤ 2e-3；C3 6 图/99/99/0 回退；C4 TPOT 24 ms、8K TTFT 0.62 s、8 路 279 tok/s、冷启动 75 s）以及 128K×图（6 图/14/14/0 回退）与 needle（125,325 → `7391`）。仍未做：LFM3/Nemotron 的 provider TP、EP、Qwen TP 性能。**环境注意**：本机需临时移走空的 `/etc/hccl_rootinfo.json` 才能建 HCCL 组（已恢复，属宿主问题；doctor 会提前报出）。交付边界与"可声称/不可声称"见 [`notes/multicard-deliverable-20261118.md`](notes/multicard-deliverable-20261118.md)；证据见 [`notes/multicard-tp2-verification-20261117.md`](notes/multicard-tp2-verification-20261117.md)、[`notes/qwen36-tp4-tp8-20261118.md`](notes/qwen36-tp4-tp8-20261118.md) |
+| **TP / EP / 多卡** | **Phase 0 + 模型级并行门（2026-11-18）**：环境探测 tp/ep/dp/pp、plan 记录并行、provider 与 **route-O 模型**都按 `parallel` fail-closed（`ModelManifest.parallel` 只对自带模型实现生效，厂商模型不受阻）、`doctor` 有 parallel 与 HCCL rootinfo 门。已验：Qwen3.6 **TP=2/4** 的 C1/C3（6 图、命中 15/15 与 99/99、0 回退），跨 TP C2 **不声明**（无 `tolerance_tp`，第 7 token 分叉）；**TP=8 首个请求挂起（未验证）**；**MuseGlimmer TP=2** 的 C1–C4（C2 1.14e-3 ≤ 2e-3；C3 6 图/99/99/0 回退；C4 TPOT 24 ms、8K TTFT 0.62 s、8 路 279 tok/s、冷启动 75 s）以及 128K×图（6 图/14/14/0 回退）与 needle（125,325 → `7391`）。仍未做：LFM3/Nemotron 的 provider TP、EP、Qwen TP 性能。**环境注意**：本机需临时移走空的 `/etc/hccl_rootinfo.json` 才能建 HCCL 组（已恢复，属宿主问题；doctor 会提前报出）。证据见 [`notes/muse-glimmer-v3-validation-20261117.md`](notes/muse-glimmer-v3-validation-20261117.md)、[`notes/qwen36-tp4-tp8-20261118.md`](notes/qwen36-tp4-tp8-20261118.md) |
 | **冷缓存 / 首次启动** | 控制模型免测（[matrix §1.9](verification-matrix.md)）；M5 部署时再量 | M2 预编译门要单独回答 |
 | **128K / 262K** | 128K 已过：TTFT 0.9433×、TPOT 0.9884×、吞吐 1.0117×、峰值 107,374 MB。262K：d10/d50 可答，d90 两臂 256 token、v3 500 token 均未答出；C4 TPOT 1.1019×、吞吐 0.9076×；峰值 107,376 MB、2 图/0 回退。40,960/8 的 OOM 是 8 seq 放大，不代表 128K/1 不可行 | 262K 能起但不过质量/C4；不要当支持 |
 

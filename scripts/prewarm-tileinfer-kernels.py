@@ -38,7 +38,24 @@ Add ``--prefill-kv-tile-pages 64`` to also build the split-prefill ladder (H19/H
 """
 import argparse
 import os
+import pathlib
+import sys
 import time
+
+from tileinfer import prewarm_cache as cache
+
+# Dev checkout: the optional research distribution lives outside the production package.  The
+# pytest conftest mounts it for tests; this script must do the same so prewarm works before
+# `pip install ./research`.
+import tileinfer as _tileinfer
+import tileinfer.models as _models
+import tileinfer.providers as _providers
+
+_RESEARCH = pathlib.Path(__file__).resolve().parents[1] / "research" / "src" / "tileinfer"
+for _package, _sub in ((_tileinfer, ""), (_models, "models"), (_providers, "providers")):
+    _overlay = _RESEARCH / _sub
+    if _overlay.is_dir() and str(_overlay) not in _package.__path__:
+        _package.__path__.append(str(_overlay))
 
 from tileinfer.integrations.prewarm import (
     KERNEL_PAGE_SIZE,
@@ -85,6 +102,28 @@ def main() -> int:
         help="the tensor dtype the engine will use; part of the compile key, so it must match",
     )
     ap.add_argument(
+        "--cache-roots",
+        nargs="*",
+        default=None,
+        help="ordered cache roots; falls back across them (env: TILEINFER_CACHE_ROOTS)",
+    )
+    ap.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="only verify that every expected variant is already marked in the cache root",
+    )
+    ap.add_argument("--force", action="store_true", help="compile even when a marker exists")
+    ap.add_argument(
+        "--manifest",
+        default=None,
+        help="write the verification manifest here (default: <root>/.tileinfer-prebuilt.manifest.json)",
+    )
+    ap.add_argument(
+        "--generation",
+        default=None,
+        help="override the source generation used in cache keys (default: hash the kernel sources)",
+    )
+    ap.add_argument(
         "--plan-only",
         action="store_true",
         help="do not compile; just print the derived pre-warm plan (CPU-only, for CI/ops diffing)",
@@ -113,7 +152,6 @@ def main() -> int:
         pool_pages_override=int(pin) if pin else None,
     )
 
-    print(f"TILELANG_CACHE_DIR={os.environ.get('TILELANG_CACHE_DIR', '(unset)')}")
     print(f"sub_pages={sub_pages(args.block_size)} {plan.summary()}")
 
     if args.plan_only:
@@ -131,53 +169,125 @@ def main() -> int:
         print("plan-only: no compilation performed")
         return 0
 
-    from tileinfer.kernels.attention.paged_decode_ascend950 import build_decode_kernel
-
-    for batch in plan.decode:
-        t0 = time.time()
-        build_decode_kernel(
-            batch=batch,
-            kv_heads=args.kv_heads,
-            group=args.group,
-            dim=args.dim,
-            page_size=args.page_size,
-            num_pages_cap=plan.pool_pages,
-            dtype=args.dtype,
+    explicit = [pathlib.Path(root) for root in (args.cache_roots or [])]
+    env_roots = cache.CacheRootSet.from_env()
+    ordered = []
+    seen = set()
+    for root in [*explicit, *(item.path for item in env_roots.roots)]:
+        if str(root) not in seen:
+            seen.add(str(root))
+            ordered.append(root)
+    roots = cache.CacheRootSet(ordered)
+    selected = roots.select()
+    if selected is None:
+        print(
+            "no usable cache root; set TILELANG_CACHE_DIR or pass --cache-roots",
+            file=sys.stderr,
         )
-        print(f"decode bucket={batch} compiled in {time.time() - t0:.0f}s", flush=True)
+        print(f"candidates={roots.describe()}", file=sys.stderr)
+        return 2
+    os.environ["TILELANG_CACHE_DIR"] = str(selected)
+    print(f"cache_root={selected}")
+    for item in roots.describe():
+        print(f"  candidate {item['path']} failures={item['failures']} {item['reason']}".rstrip())
 
+    kernel_root = pathlib.Path(__file__).resolve().parents[1] / "research" / "src" / "tileinfer" / "kernels"
+    source_paths = [kernel_root, pathlib.Path(__file__).resolve().parents[1] / "tileinfer" / "_version.py"]
+    generation = args.generation or cache.source_generation(source_paths)
+
+    decode_specs = [
+        ("decode", batch, args.kv_heads, args.group, args.dim, args.page_size, plan.pool_pages, args.dtype)
+        for batch in plan.decode
+    ]
+    prefill_specs = []
     if args.prefill:
-        from tileinfer.kernels.attention.paged_decode_ascend950 import (
-            build_prefill_kernel,
-            build_prefill_split_frontier_kernel,
-            build_prefill_split_head_kernel,
-        )
-
         for spec in plan.prefill:
-            t0 = time.time()
-            if len(spec) == 9:  # plain prefill variant
-                (batch, kvh, grp, dim, page, pages, tiles, block_q, dt) = spec
-                build_prefill_kernel(
-                    batch=batch, kv_heads=kvh, group=grp, dim=dim, page_size=page,
-                    num_pages_cap=pages, num_tiles=tiles, block_q=block_q, dtype=dt,
-                )
-                tag = f"tiles={tiles}"
-            else:  # split-KV prefill pair (head + frontier)
-                (batch, kvh, grp, dim, page, pages, tiles, block_q, dt, max_splits) = spec
-                build_prefill_split_head_kernel(
-                    batch=batch, kv_heads=kvh, group=grp, dim=dim, page_size=page,
-                    num_pages_cap=pages, num_tiles=tiles, max_splits=max_splits,
-                    num_slots=tiles + 1, block_q=block_q, dtype=dt,
-                )
-                build_prefill_split_frontier_kernel(
-                    batch=batch, kv_heads=kvh, group=grp, dim=dim, page_size=page,
-                    num_pages_cap=pages, num_tiles=tiles, max_splits=max_splits,
-                    num_slots=tiles + 1, block_q=block_q, dtype=dt,
-                )
-                tag = f"tiles={tiles} split(head+frontier,ms={max_splits})"
-            print(f"prefill {tag} compiled in {time.time() - t0:.0f}s", flush=True)
+            prefill_specs.append(("prefill", *spec))
+    specs = [*decode_specs, *prefill_specs]
+    keys = [cache.kernel_key(*spec, generation=generation) for spec in specs]
+    index = cache.CacheIndex(selected)
+    manifest_path = pathlib.Path(args.manifest) if args.manifest else (
+        selected / ".tileinfer-prebuilt.manifest.json"
+    )
 
-    print("pre-warm done")
+    if args.verify_only:
+        missing = index.verify(keys)
+        if missing:
+            print(f"cache incomplete: {len(missing)}/{len(keys)} variants missing")
+            for spec, key in zip(specs, keys):
+                if key in missing:
+                    print(f"  MISSING {key[:12]} {spec}")
+            return 1
+        print(f"cache verified: {len(keys)} variants generation={generation}")
+        print(f"TILEINFER_KERNEL_MANIFEST={manifest_path}")
+        return 0
+
+    from tileinfer.kernels.attention.paged_decode_ascend950 import (
+        build_decode_kernel,
+        build_prefill_kernel,
+        build_prefill_split_frontier_kernel,
+        build_prefill_split_head_kernel,
+    )
+
+    def compile_spec(spec):
+        if spec[0] == "decode":
+            _, batch, kvh, grp, dim, page, pages, dt = spec
+            build_decode_kernel(
+                batch=batch,
+                kv_heads=kvh,
+                group=grp,
+                dim=dim,
+                page_size=page,
+                num_pages_cap=pages,
+                dtype=dt,
+            )
+            return f"decode bucket={batch}"
+        _, batch, kvh, grp, dim, page, pages, tiles, block_q, dt, *rest = spec
+        if not rest:
+            build_prefill_kernel(
+                batch=batch, kv_heads=kvh, group=grp, dim=dim, page_size=page,
+                num_pages_cap=pages, num_tiles=tiles, block_q=block_q, dtype=dt,
+            )
+            return f"prefill tiles={tiles}"
+        (max_splits,) = rest
+        build_prefill_split_head_kernel(
+            batch=batch, kv_heads=kvh, group=grp, dim=dim, page_size=page,
+            num_pages_cap=pages, num_tiles=tiles, max_splits=max_splits,
+            num_slots=tiles + 1, block_q=block_q, dtype=dt,
+        )
+        build_prefill_split_frontier_kernel(
+            batch=batch, kv_heads=kvh, group=grp, dim=dim, page_size=page,
+            num_pages_cap=pages, num_tiles=tiles, max_splits=max_splits,
+            num_slots=tiles + 1, block_q=block_q, dtype=dt,
+        )
+        return f"prefill tiles={tiles} split(head+frontier,ms={max_splits})"
+
+    compiled = 0
+    skipped = 0
+    for spec, key in zip(specs, keys):
+        if not args.force and index.has(key):
+            print(f"cache hit {key[:12]} {spec[0]}", flush=True)
+            skipped += 1
+            continue
+        t0 = time.time()
+        label = compile_spec(spec)
+        index.record(key, spec, generation=generation)
+        compiled += 1
+        print(f"{label} compiled in {time.time() - t0:.0f}s ({key[:12]})", flush=True)
+
+    index.write_manifest(
+        manifest_path,
+        {
+            "schema": 1,
+            "generation": generation,
+            "root": str(selected),
+            "keys": keys,
+            "specs": specs,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        },
+    )
+    print(f"pre-warm done: compiled={compiled} cached={skipped} variants={len(specs)}")
+    print(f"TILEINFER_KERNEL_MANIFEST={manifest_path}")
     return 0
 
 

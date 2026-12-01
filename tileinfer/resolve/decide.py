@@ -292,6 +292,25 @@ def decide(
                 reason=model_parallel_reason,
             )
         )
+
+    # A declaration may name the exact sharding sizes it has evidence for.  ``parallel`` is
+    # axis-level (``tp`` covers TP=2 and TP=4 alike), so this is the only place a model can say
+    # "TP=2 yes, TP=4 no" without weakening the axis gate.  Only manifests that carry a
+    # ``support.tp`` list are constrained.
+    allowed_tp = manifest.support.get("tp")
+    if allowed_tp is not None:
+        allowed = {str(value) for value in allowed_tp}
+        if str(env.tp_size) not in allowed:
+            gaps.append(
+                Gap(
+                    capability="model.tp_size",
+                    required=True,
+                    reason=(
+                        f"TP={env.tp_size} is not declared for {manifest.name}; "
+                        f"the manifest covers TP in {sorted(allowed)}"
+                    ),
+                )
+            )
     servable = not any(g.required for g in gaps)
 
     # Out-of-tree model: the declaration names the module that owns the missing upstream model.

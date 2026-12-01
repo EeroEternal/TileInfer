@@ -195,3 +195,15 @@ def test_probe_explicit_sizes_override_the_environment(monkeypatch) -> None:
     monkeypatch.setenv("TILEINFER_TP_SIZE", "4")
     env = probe(tp_size=1)
     assert env.parallel_axes() == ("single",)
+
+def test_tp_outside_support_list_is_fail_closed_but_tp2_is_declared() -> None:
+    tp2 = dataclasses.replace(_vendor_env(), tp_size=2)
+    plan2, report2 = decide(MUSE_GLIMMER, tp2)
+    assert report2.servable
+    assert plan2.parallel == ("tp",)
+
+    tp_other = dataclasses.replace(_vendor_env(), tp_size=3)
+    plan_other, report_other = decide(MUSE_GLIMMER, tp_other)
+    assert not report_other.servable
+    assert any(gap.capability == "model.tp_size" for gap in report_other.gaps)
+    assert any("TP=3" in gap.reason for gap in report_other.gaps)

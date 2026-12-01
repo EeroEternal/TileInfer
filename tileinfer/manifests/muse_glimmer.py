@@ -12,7 +12,7 @@ format (``reasoning_parser_impl``); everything else — attention (including the
 management, worker, graphs — stays with the vendor.
 
 Fact source: ``/home/models/Muse-Glimmer-30B/config.json`` (text_config) and the weight index;
-verified on the device (see ``docs/notes/muse-glimmer-static.md``).  The C2 sample is not
+verified on the device (see ``docs/notes/muse-glimmer-v3-validation-20261117.md``).  The C2 sample is not
 captured yet, so this declaration drives deployment but not numeric acceptance.
 """
 
@@ -120,5 +120,5 @@ MUSE_GLIMMER = ModelManifest(
         "max_context_verified": 131072,
     },
     hooks=("muse_v_contiguous",),
-    source="docs/notes/muse-glimmer-static.md",
+    source="docs/notes/muse-glimmer-v3-validation-20261117.md",
 )

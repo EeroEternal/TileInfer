@@ -107,7 +107,7 @@ Cold start (fresh `VLLM_CACHE_ROOT`, eager, `max-model-len 8192`): **38 s** from
 Absolute single-stream decode is ~41 ms/token (24.5 tok/s) for ≤32K prompts, stable across
 cards (0/1/4 measured: 41.29–41.32 ms); at 125K prompt it is 48.4 ms/token, and the 125K
 prefill takes 30.3 s (TTFT). This machine is ~11% slower than the
-**unverified** 37 ms/tok line in `muse-glimmer-static.md`; that line has no command, prompt
+**unverified** 37 ms/tok line in `archive/muse-glimmer-static.md`; that line has no command, prompt
 or date, so by `performance.md` §1 it is `[待复核]`, not a baseline. Most plausible source
 of the gap is the NNAL build (9.2.0-beta.1 against CANN 9.3), not the card.
 

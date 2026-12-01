@@ -51,7 +51,7 @@ Reason: The JSON format is incorrect.
   `HCCL_ENABLE_OPEN_AICPU=0` 没有改变失败点。
 
 共享环境里的 Qwen TP=2 也遇到同一 `RootInfoDetect failed`，见
-[`multicard-tp2-verification-20261117.md`](multicard-tp2-verification-20261117.md)。
+[`archive/multicard-tp2-verification-20261117.md`](archive/multicard-tp2-verification-20261117.md)。
 因此这是宿主/HCCL 根信息与拓扑问题，不是 Nemotron provider 的算子路径；所有临时
 rootinfo 已删除，`/etc/hccl_rootinfo.json` 已恢复为空目录。
 

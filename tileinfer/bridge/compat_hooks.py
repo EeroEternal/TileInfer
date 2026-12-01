@@ -81,7 +81,7 @@ HOOKS: Dict[str, CompatHook] = {
         installer="",
         disable_env="",
         delete_when="vllm-ascend sliding-window prefill accepts a strided value",
-        evidence="docs/notes/muse-glimmer-static.md",
+        evidence="docs/notes/muse-glimmer-v3-validation-20261117.md",
         notes="Model-side fix, not a runtime hook; recorded so the workaround is not forgotten.",
     ),
 }
