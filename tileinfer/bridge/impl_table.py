@@ -76,6 +76,8 @@ def _install_mamba2(report: ImplReport) -> None:
     from tileinfer.providers.capability.state import mamba2
 
     _install_mamba2_ascend_spec_metadata(report)
+    _install_mamba_state_zeroing(report)
+    _install_gated_rmsnorm(report)
     for op, paths in _MAMBA2_TARGETS.items():
         impl = getattr(mamba2, op)
         bound = 0
@@ -90,6 +92,74 @@ def _install_mamba2(report: ImplReport) -> None:
                 report.installed.append(path)
         if bound == 0:
             report.failed[op] = "no vLLM target resolves (version/module drift)"
+
+
+def _install_gated_rmsnorm(report: ImplReport) -> None:
+    """Route the mixer's gated RMSNorm through one grouped ``npu_rms_norm``.
+
+    The eager body is five ops and measures 76.4 us per call at T=2048; the grouped form is
+    42.3 us.  One call per mamba layer per step makes this ~14 ms on a 4K conc8 run.  Not
+    bit-identical by construction (the weight multiply moves before the bf16 narrowing), so
+    it is held to the 4.883e-4 relative gate and stays behind ``TILEINFER_GATED_RMSNORM_FUSED``.
+    """
+    try:
+        from tileinfer.bridge import nemotron_norm
+
+        if nemotron_norm.install_gated_rmsnorm():
+            report.installed.append("Mixer2RMSNormGated.forward_native")
+        else:
+            # Not a failure: the vendor module only exists on stacks that ship the mixer,
+            # and a CPU-only test box legitimately has no Mamba2 layer to patch.
+            report.extra["gated_rmsnorm"] = "Mixer2RMSNormGated not importable; skipped"
+    except Exception as exc:  # noqa: BLE001 - a missing vendor module is data, not a crash
+        report.extra["gated_rmsnorm"] = f"skipped: {type(exc).__name__}: {exc}"
+
+
+def _install_mamba_state_zeroing(report: ImplReport) -> None:
+    """Zero Mamba2 state caches after graph capture, before serving.
+
+    Capture runs dummy forward passes through the Mamba2 layers; on this stack it leaves
+    the conv/SSM caches non-zero.  A request whose prompt is one token is scheduled as a
+    decode step, so it reads that cache before any prefill has written a valid state and
+    the first decode replay can return NaN.  A two-token prompt runs prefill first and
+    overwrites the cache, which is why the failure looked prompt-specific.  Zero once
+    after capture; no request has written state yet, so this cannot discard real state.
+    """
+    try:
+        import torch
+        from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
+    except Exception as exc:  # noqa: BLE001 - optional bridge hook
+        report.skipped.append(f"mamba2:state_zeroing unavailable: {exc}")
+        return
+    if getattr(NPUModelRunner, "_tileinfer_mamba_state_zeroed", False):
+        return
+
+    def _zero(model: Any, where: str) -> None:
+        try:
+            count = 0
+            for module in model.modules():
+                cache = getattr(module, "kv_cache", None)
+                if cache is None or not hasattr(module, "conv_weights"):
+                    continue
+                tensors = cache if isinstance(cache, (list, tuple)) else (cache,)
+                for tensor in tensors:
+                    if torch.is_tensor(tensor) and tensor.numel():
+                        tensor.zero_()
+                        count += 1
+            logger.info("TileInfer: zeroed %d Mamba2 state tensor(s) %s", count, where)
+        except Exception as exc:  # noqa: BLE001 - never break startup
+            logger.warning("TileInfer: Mamba2 state zeroing failed: %s", exc)
+
+    original_capture = NPUModelRunner.capture_model
+
+    def capture_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original_capture(self, *args, **kwargs)
+        _zero(self.model, "after graph capture")
+        return result
+
+    NPUModelRunner.capture_model = capture_model
+    NPUModelRunner._tileinfer_mamba_state_zeroed = True
+    report.installed.append("mamba2:state_zeroing")
 
 
 def _install_mamba2_ascend_spec_metadata(report: ImplReport) -> None:

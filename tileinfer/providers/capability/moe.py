@@ -1,15 +1,14 @@
-"""Torch implementations of the three MoE operators the Ascend backend needs.
+"""Torch implementations of the two MoE operators the Ascend backend needs.
 
 Why these exist
 ---------------
-vLLM 0.23 runs every MoE layer through operators an Ascend backend cannot build: ``topk_softmax``
-and ``moe_align_block_size`` are ``torch.ops._moe_C`` CUDA kernels, and ``fused_experts`` is a Triton
-kernel (plus the ``torch.ops._C``/``torch.ops._moe_C`` grouped GEMMs it calls).  The model only needs
-the *semantics*: softmax-then-top-k routing, the padded per-expert slot layout the grouped GEMM
-consumes, and the SwiGLU expert MLP with the weighted combine.  This module provides all three in
-torch, **correctness first** - the expert loop is deliberately naive; the TileInfer kernels in
-``tileinfer.kernels.moe`` (research distribution) is the performance step, and they consume exactly the layout produced
-here.
+vLLM 0.23 runs every MoE layer through operators an Ascend backend cannot build:
+``moe_align_block_size`` is a ``torch.ops._moe_C`` CUDA kernel and ``fused_experts`` is a Triton
+kernel (plus the grouped GEMMs it calls).  The model only needs the semantics: the padded
+per-expert slot layout the grouped GEMM consumes, and the non-gated relu2 expert MLP with the
+weighted combine.  This module provides both in torch, correctness first; the expert loop is
+deliberately naive, and the TileInfer kernels in ``tileinfer.kernels.moe`` are the performance
+step that consumes exactly the layout produced here.
 
 Provenance of every semantic claim
 ----------------------------------
@@ -28,11 +27,6 @@ Signatures, as the real source states them
 ------------------------------------------
 ::
 
-    # vllm/_custom_ops.py:2494-2509  ->  torch.ops._moe_C.topk_softmax
-    def topk_softmax(topk_weights, topk_ids, token_expert_indices, gating_output,
-                     renormalize: bool = False,
-                     e_score_correction_bias: torch.Tensor | None = None) -> None
-
     # vllm/_custom_ops.py:2346-2363  ->  torch.ops._moe_C.moe_align_block_size
     def moe_align_block_size(topk_ids, num_experts, block_size,
                              sorted_token_ids, experts_ids, num_tokens_post_pad,
@@ -46,7 +40,7 @@ Signatures, as the real source states them
                       expert_map: torch.Tensor | None = None,
                       quant_config: FusedMoEQuantConfig | None = None) -> torch.Tensor
 
-The three implementations below take those arguments **in that order**, so a positional call from
+The two implementations below take those arguments **in that order**, so a positional call from
 vLLM lands correctly, and every knob this module cannot honour is either implemented or raises
 (never silently ignored) - see "What the real source settles" and "Refused, with the reason".
 
@@ -55,45 +49,25 @@ What the real source settles (it was inferred before)
 1. ``moe_align_block_size``'s positional order is ``(topk_ids, num_experts, block_size, ...)`` -
    ``num_experts`` **before** ``block_size`` (``vllm___custom_ops.py:2346-2354``).  This is the
    primary signature here, and it is no longer a guess.
-   :func:`moe_align_block_size_block_first` keeps the other order because a *different*,
-   newer module-level helper uses it - ``.../fused_moe/fused_moe.py:1465-1471`` calls
-   ``moe_align_block_size(topk_ids, block_size, global_num_experts, expert_map,
-   ignore_invalid_experts)`` from ``...fused_moe.moe_align_block_size``, which **returns** a triple
-   instead of writing into caller buffers.  That one is not this ABI and must not be bound to this
-   function (``ops/install.py`` says so where it matters).
-2. ``renormalize`` is an explicit argument of ``topk_softmax`` itself (default ``False``, :2499), so
-   renormalising inside this function is the same contract upstream has - it is not a guess about
-   ``select_experts`` any more.  The value is still applied in fp32 before the cast to
-   ``topk_weights.dtype``.
-3. ``fused_experts``'s positional core is ``(hidden_states, w1, w2, topk_weights, topk_ids)``, then
+2. ``fused_experts``'s positional core is ``(hidden_states, w1, w2, topk_weights, topk_ids)``, then
    ``activation``, ``apply_router_weight_on_input``, ``global_num_experts``, ``expert_map`` and
    ``quant_config`` (:1474-1485).  Our signature is that one, with the TileInfer extras (shared
-   expert, ``out_dtype``) keyword-only *after* it, so an upstream call - positional or keyword -
-   binds without adaptation.
+   expert, ``out_dtype``, ``weights_transposed``) keyword-only *after* it, so an upstream call -
+   positional or keyword - binds without adaptation.
 
 What is still inferred, and therefore tolerant
 ----------------------------------------------
-1. ``token_expert_indices``' fill convention in ``topk_softmax``.  The wrapper's signature proves
-   nothing about what the CUDA kernel writes there, and ``csrc/`` is not in the local subset.  Two
-   conventions are plausible (``token * num_experts + expert`` vs. the expanded token index alone)
-   [推断]; both are implemented and selectable.  The default cannot corrupt numerics: none of the
-   other operators in this module read that buffer - ``fused_experts`` derives everything from
-   ``topk_ids``.
-2. Whether upstream fills ``sorted_token_ids``/``experts_ids`` past ``num_tokens_post_pad``.  We fill
+1. Whether upstream fills ``sorted_token_ids``/``experts_ids`` past ``num_tokens_post_pad``.  We fill
    the *whole* buffer (sentinel / expert 0), which is a safe superset: a consumer that reads a whole
    block past the end sees exactly the "inactive tile" pattern the kernels already gate on
    [内核 docstring].
 
 Refused, with the reason (accepted by the signature, rejected at the value)
 --------------------------------------------------------------------------
-These three are part of the real signatures and are *implemented* nowhere in this module.  Accepting
+These operators are part of the real signatures and are *implemented* nowhere in this module.  Accepting
 them silently would produce wrong routing/expert math, so each raises ``NotImplementedError`` naming
 what is missing:
 
-* ``topk_softmax(e_score_correction_bias=...)`` - the DeepSeek-style selection bias the CUDA kernel
-  applies before top-k.  The wrapper shows the parameter exists (:2500) but not *where* the kernel
-  adds it (selection score only, or the returned weight too), and getting that wrong changes which
-  experts fire.  ``None`` (the default, and what every un-biased router passes) is exact.
 * ``moe_align_block_size(expert_map=...)`` - the expert-parallel global->local remap.  Its exact
   interaction with the padded layout (which slots a ``-1`` expert leaves behind) is in the CUDA body,
   which is not local; v0 has no EP (plan §0), so ``None`` is the only path that runs.
@@ -119,18 +93,14 @@ import os
 
 import torch
 
+from tileinfer.observ import moestats
+from tileinfer.observ.phase import timed, timed_fn
+
 __all__ = [
-    "TOKEN_EXPERT_INDEX_MODES",
     "fused_experts",
     "moe_align_block_size",
-    "moe_align_block_size_block_first",
     "silu_and_mul",
-    "topk_softmax",
 ]
-
-#: Accepted values for :func:`topk_softmax`'s ``token_expert_index_mode`` (see the module's
-#: "What is still inferred" note 1 - the CUDA body that would settle it is not in the local subset).
-TOKEN_EXPERT_INDEX_MODES = ("token_expert", "token")
 
 #: The ``quant_config`` attributes that mean "this config quantises something".  The names are the
 #: ones ``torch.ops.vllm.fused_experts`` is called with (``fused_moe.py:1498-1514``), i.e. the
@@ -522,118 +492,7 @@ def _matmul_dtype(hidden_states: torch.Tensor) -> torch.dtype:
 
 
 # ---------------------------------------------------------------------------------------------
-# Op 1: topk_softmax
-# ---------------------------------------------------------------------------------------------
-
-
-def topk_softmax(
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    token_expert_indices: torch.Tensor,
-    gating_output: torch.Tensor,
-    renormalize: bool = False,
-    e_score_correction_bias: Optional[torch.Tensor] = None,
-    *,
-    token_expert_index_mode: str = "token_expert",
-) -> None:
-    """Fill ``topk_weights``/``topk_ids``/``token_expert_indices`` from router logits, in place.
-
-    Signature is ``vllm/_custom_ops.py:2494-2501`` verbatim (which forwards to
-    ``torch.ops._moe_C.topk_softmax`` at :2502): four pre-allocated output/input buffers, then
-    ``renormalize`` and ``e_score_correction_bias``, no return value.  ``token_expert_index_mode``
-    is this module's only extension and is keyword-only, so every upstream call form works unchanged.
-
-    Semantics
-    ---------
-    * softmax over **all** experts in fp32, whatever ``gating_output``'s dtype is [推断] (the CUDA
-      op loads to float before the reduction; doing it in the logits' own dtype would make bf16
-      routing disagree with the fp32 reference);
-    * ``k = topk_ids.shape[1]`` experts with the largest probability, descending;
-    * **ties are broken towards the lower expert index**, explicitly and by construction: the
-      selection is a *stable descending* sort over all experts (``torch.argsort(..., stable=True)``
-      keeps equal elements in ascending-expert order), not ``torch.topk``, whose tie order is
-      unspecified.  This is the only tie rule that makes the kernel and the CPU reference agree on
-      degenerate routers (uniform logits, saturated fp32, duplicated logits from a folded gate);
-    * the values written are the softmax probabilities of the selected experts, cast into
-      ``topk_weights``' dtype; ``topk_ids`` receives the expert indices in ``topk_ids``' dtype;
-    * ``renormalize=True`` divides the selected weights by their sum **in fp32, before** the cast to
-      ``topk_weights.dtype`` (the same contract the op's own argument implies, :2499).
-
-    Parameters
-    ----------
-    topk_weights : ``[num_tokens, top_k]`` float buffer, filled in place.
-    topk_ids : ``[num_tokens, top_k]`` integer buffer, filled in place.
-    token_expert_indices : ``[num_tokens, top_k]`` integer buffer, filled in place.  Convention
-        ``"token_expert"`` (default) writes ``token_idx * num_experts + expert_idx``, ``"token"``
-        writes the expanded token index alone - see the module's [推断] note 1; nothing else in
-        this module reads this buffer.
-    gating_output : ``[num_tokens, num_experts]`` router logits (fp32 or bf16, any float dtype).
-    renormalize : divide the selected weights by their sum (off by default, as upstream's is).
-    e_score_correction_bias : **refused when not None** - see the module docstring.  It is accepted
-        so the real signature binds; the kernel's placement of the bias is not in the local subset,
-        and guessing it would change which experts fire.
-    token_expert_index_mode : see ``token_expert_indices`` above.
-    """
-    if e_score_correction_bias is not None:
-        raise NotImplementedError(
-            "topk_softmax(e_score_correction_bias=...) is not implemented: vLLM's wrapper accepts "
-            "it (vllm/_custom_ops.py:2500) and forwards it to torch.ops._moe_C.topk_softmax "
-            "(:2502-2508), but whether the CUDA kernel adds it to the selection score only or to "
-            "the returned weight as well is in the kernel body, which is not in "
-            "reference/vllm-0.23/. Pass None (the default, and what an un-biased router does): that "
-            "path is exact."
-        )
-    if gating_output.dim() != 2:
-        raise ValueError(
-            f"topk_softmax expects 2-D gating_output [num_tokens, num_experts], "
-            f"got shape {tuple(gating_output.shape)}"
-        )
-    num_tokens, num_experts = gating_output.shape
-    if topk_ids.shape != topk_weights.shape:
-        raise ValueError(
-            f"topk_ids {tuple(topk_ids.shape)} and topk_weights {tuple(topk_weights.shape)} "
-            "must have the same shape"
-        )
-    if topk_ids.dim() != 2 or topk_ids.shape[0] != num_tokens:
-        raise ValueError(
-            f"topk_ids must be [num_tokens={num_tokens}, top_k], got {tuple(topk_ids.shape)}"
-        )
-    if token_expert_indices.shape != topk_ids.shape:
-        raise ValueError(
-            f"token_expert_indices {tuple(token_expert_indices.shape)} must match "
-            f"topk_ids {tuple(topk_ids.shape)}"
-        )
-    top_k = topk_ids.shape[1]
-    if not 1 <= top_k <= num_experts:
-        raise ValueError(f"top_k={top_k} must be in [1, num_experts={num_experts}]")
-    if token_expert_index_mode not in TOKEN_EXPERT_INDEX_MODES:
-        raise ValueError(
-            f"token_expert_index_mode must be one of {TOKEN_EXPERT_INDEX_MODES}, "
-            f"got {token_expert_index_mode!r}"
-        )
-
-    # fp32 softmax over all experts [推断]; the cast is a no-op for fp32 logits.
-    probs = torch.softmax(gating_output.to(torch.float32), dim=-1)
-    # Stable descending sort: equal probabilities keep ascending expert order, i.e. the tie rule
-    # is "lower expert index wins" by construction.
-    order = torch.argsort(probs, dim=-1, descending=True, stable=True)[:, :top_k]
-    weights = probs.gather(1, order)
-    if renormalize:
-        weights = weights / weights.sum(dim=-1, keepdim=True)
-
-    topk_ids.copy_(order.to(topk_ids.dtype))
-    topk_weights.copy_(weights.to(topk_weights.dtype))
-
-    tokens = torch.arange(num_tokens, device=gating_output.device, dtype=torch.int64).unsqueeze(1)
-    if token_expert_index_mode == "token_expert":
-        filled = tokens * num_experts + order
-    else:  # "token"
-        filled = tokens.expand_as(order)
-    token_expert_indices.copy_(filled.to(token_expert_indices.dtype))
-
-
-# ---------------------------------------------------------------------------------------------
-# Op 2: moe_align_block_size
+# Op 1: moe_align_block_size
 # ---------------------------------------------------------------------------------------------
 
 
@@ -763,43 +622,8 @@ def moe_align_block_size(
     num_tokens_post_pad.reshape(-1)[0] = total_slots_dev.to(num_tokens_post_pad.dtype)
 
 
-def moe_align_block_size_block_first(
-    topk_ids: torch.Tensor,
-    block_size: int,
-    num_experts: int,
-    sorted_token_ids: torch.Tensor,
-    experts_ids: torch.Tensor,
-    num_tokens_post_pad: torch.Tensor,
-    expert_map: Optional[torch.Tensor] = None,
-    *,
-    validate: bool = True,
-) -> None:
-    """:func:`moe_align_block_size` with ``block_size`` before ``num_experts``.
-
-    Kept because a *different* helper in vLLM 0.23 uses this order:
-    ``.../fused_moe/fused_moe.py:1465-1471`` calls
-    ``moe_align_block_size(topk_ids, block_size, global_num_experts, expert_map,
-    ignore_invalid_experts)`` from the ``vllm.model_executor.layers.fused_moe.moe_align_block_size``
-    module.  That function **returns** ``(sorted_token_ids, expert_ids, num_tokens_post_padded)``
-    (see the ``return`` at :1465 and the ``_prepare_expert_assignment`` contract at :1437-1438)
-    instead of writing into caller buffers, so it is *not* this ABI: ``ops/install.py`` deliberately
-    does not bind it.  This alias exists only so a call site with the positional order of that
-    module can be served by hand, with the same in-place semantics.
-    """
-    return moe_align_block_size(
-        topk_ids,
-        num_experts,
-        block_size,
-        sorted_token_ids,
-        experts_ids,
-        num_tokens_post_pad,
-        expert_map,
-        validate=validate,
-    )
-
-
 # ---------------------------------------------------------------------------------------------
-# Op 3: fused_experts
+# Op 2: fused_experts
 # ---------------------------------------------------------------------------------------------
 
 
@@ -840,14 +664,17 @@ def _grouped_non_gated(
     top_k: int,
     num_experts: int,
     compute: torch.dtype,
+    weights_transposed: bool = False,
 ) -> Optional[torch.Tensor]:
     """Sorted grouped-matmul implementation of the non-gated expert MLP.
 
-    Layouts follow the checkpoint: ``w1`` is ``[E, I, H]`` and ``w2`` is ``[E, H, I]``;
-    ``npu_grouped_matmul`` wants the transposed views.  Dead slots (``local < 0``) are mapped
-    to expert 0 with a zero input, so they produce zeros after the second projection without a
-    data-dependent gather.  Returns the already-weighted, token-major sum, or ``None`` when the
-    caller must use the reference loop.
+    With checkpoint layout, ``w1`` is ``[E, I, H]`` and ``w2`` is ``[E, H, I]``;
+    ``npu_grouped_matmul`` wants the transposed views.  With
+    ``weights_transposed=True`` (the bridge pretransposed them once after loading), ``w1`` is
+    already ``[E, H, I]`` and ``w2`` is already ``[E, I, H]``.  Dead slots (``local < 0``) are
+    mapped to expert 0 with a zero input, so they produce zeros after the second projection
+    without a data-dependent gather.  Returns the already-weighted, token-major sum, or ``None``
+    when the caller must use the reference loop.
     """
     if (
         num_tokens == 0
@@ -873,31 +700,63 @@ def _grouped_non_gated(
     counts.index_add_(0, safe, torch.ones_like(safe))
     mask = active.index_select(0, order).unsqueeze(1).to(compute)
 
-    slot_tokens = torch.arange(num_tokens, device=x.device, dtype=torch.int64).repeat_interleave(top_k)
-    x_slot = x.index_select(0, slot_tokens).index_select(0, order) * mask
-    w1t = w1.to(compute).transpose(1, 2).contiguous()
-    w2t = w2.to(compute).transpose(1, 2).contiguous()
-    gate = torch_npu.npu_grouped_matmul(
-        x=[x_slot],
-        weight=[w1t],
-        split_item=2,
-        group_list_type=1,
-        group_type=0,
-        group_list=counts,
-    )[0]
-    act = torch.relu(gate).square()
-    y = torch_npu.npu_grouped_matmul(
-        x=[act],
-        weight=[w2t],
-        split_item=2,
-        group_list_type=1,
-        group_type=0,
-        group_list=counts,
-    )[0]
-    slot_out = y.index_select(0, inverse).to(torch.float32)
-    return (slot_out.view(num_tokens, top_k, -1) * flat_weights.view(num_tokens, top_k, 1)).sum(dim=1)
+    with timed("moe.gather"):
+        slot_tokens = torch.arange(num_tokens, device=x.device, dtype=torch.int64).repeat_interleave(top_k)
+        # One gather, not two: the old form first expanded tokens into slot order and then
+        # reordered that [slots, hidden] buffer by expert.  Selecting the *token* indices
+        # through ``order`` once produces the same rows without the intermediate 66 MB copy
+        # (2048 tokens x top_k=6 x hidden=2688 in bf16).
+        sorted_tokens = slot_tokens.index_select(0, order)
+        x_slot = x.index_select(0, sorted_tokens) * mask
+    with timed("moe.weight_layout"):
+        # npu_grouped_matmul accepts the transposed stride view directly; the bridge
+        # pretransposes at load time so decode does not copy every expert every step.
+        w1t = w1 if weights_transposed else w1.to(compute).transpose(1, 2)
+        w2t = w2 if weights_transposed else w2.to(compute).transpose(1, 2)
+    with timed("moe.gmm_gate_up"):
+        gate = torch_npu.npu_grouped_matmul(
+            x=[x_slot],
+            weight=[w1t],
+            split_item=2,
+            group_list_type=1,
+            group_type=0,
+            group_list=counts,
+        )[0]
+    with timed("moe.act"):
+        # ``gate`` is this call's private grouped-matmul output.  ReLU + square
+        # in place avoids two materialised [slots, inter] tensors (at 16K tokens
+        # that is 2 x 364 MB); the old form was act 203 ms at 128K.
+        act = gate.relu_().square_()
+    with timed("moe.gmm_down"):
+        y = torch_npu.npu_grouped_matmul(
+            x=[act],
+            weight=[w2t],
+            split_item=2,
+            group_list_type=1,
+            group_type=0,
+            group_list=counts,
+        )[0]
+    with timed("moe.combine"):
+        # Fold gather + router weight + top-k reduction into one TileLang pass.
+        # It consumes ``y`` in expert-sorted order and ``inverse`` directly, so
+        # neither the 66 MB bf16 gather nor the promoted 132 MB fp32 product is
+        # materialised.  Non-tiled geometries fall back to the torch form below.
+        hidden = y.shape[1]
+        try:
+            from . import moe_combine  # noqa: PLC0415
 
+            if moe_combine.supported(num_tokens, top_k, hidden, y, inverse, flat_weights):
+                return moe_combine.combine(
+                    y, inverse, flat_weights, num_tokens, top_k, hidden
+                )
+        except Exception:  # noqa: BLE001 - optional fast path, torch stays correct
+            pass
+        slot_out = y.index_select(0, inverse)
+        return (slot_out.view(num_tokens, top_k, -1) * flat_weights.view(num_tokens, top_k, 1)).sum(
+            dim=1, dtype=torch.float32
+        )
 
+@timed_fn("moe.fused_experts")
 def fused_experts(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -914,6 +773,7 @@ def fused_experts(
     w2_shared: Optional[torch.Tensor] = None,
     shared_gate_weight: Optional[torch.Tensor] = None,
     out_dtype: Optional[torch.dtype] = None,
+    weights_transposed: bool = False,
 ) -> torch.Tensor:
     """Routed MoE MLP with the weighted top-k combine (plus an optional shared expert).
 
@@ -922,8 +782,8 @@ def fused_experts(
     ``apply_router_weight_on_input``, ``global_num_experts``, ``expert_map``, ``quant_config``.
     Note it is *not* the order this module used before the source was available
     (``expert_map`` used to precede ``global_num_experts``), so a positional call would have swapped
-    two integers/tensors.  The TileInfer extras (shared expert, ``out_dtype``) are keyword-only
-    **after** ``quant_config``, so they cannot shadow an upstream argument.
+    two integers/tensors.  The TileInfer extras (shared expert, ``out_dtype``, ``weights_transposed``)
+    are keyword-only **after** ``quant_config``, so they cannot shadow an upstream argument.
 
     ``activation`` arrives as a ``MoEActivation`` enum member from that call site
     (``MoEActivation.SILU`` is the default; the wrapper passes ``activation.value`` - a **string** -
@@ -936,7 +796,7 @@ def fused_experts(
         hidden_states [num_tokens, hidden]        bf16/fp32
         w1            [num_experts, 2*inter, hidden]   rows 0..inter-1 = gate, inter..2*inter-1 = up
         w2            [num_experts, hidden, inter]
-        topk_ids      [num_tokens, top_k]  int   (from :func:`topk_softmax`)
+        topk_ids      [num_tokens, top_k]  int   (router output)
         topk_weights  [num_tokens, top_k]  float
 
     and the math, per token ``t`` with ``e_k = topk_ids[t, k]`` [参考实现]
@@ -1005,14 +865,27 @@ def fused_experts(
         )
 
     num_tokens, hidden = hidden_states.shape
-    num_experts, two_i, w1_hidden = w1.shape
-    if w1_hidden != hidden:
-        raise ValueError(f"w1 has hidden={w1_hidden}, expected {hidden}")
-    if gated and two_i % 2 != 0:
-        raise ValueError(f"gated w1's second dimension must be 2*inter (even), got {two_i}")
-    inter = two_i // 2 if gated else two_i
-    if tuple(w2.shape) != (num_experts, hidden, inter):
-        raise ValueError(f"w2 must be [{num_experts}, {hidden}, {inter}], got {tuple(w2.shape)}")
+    if weights_transposed and gated:
+        raise ValueError("weights_transposed is only defined for the non-gated expert MLP")
+    if weights_transposed:
+        num_experts, w1_hidden, inter = w1.shape
+        if w1_hidden != hidden:
+            raise ValueError(f"transposed w1 has hidden={w1_hidden}, expected {hidden}")
+        if tuple(w2.shape) != (num_experts, inter, hidden):
+            raise ValueError(
+                f"transposed w2 must be [{num_experts}, {inter}, {hidden}], got {tuple(w2.shape)}"
+            )
+    else:
+        num_experts, two_i, w1_hidden = w1.shape
+        if w1_hidden != hidden:
+            raise ValueError(f"w1 has hidden={w1_hidden}, expected {hidden}")
+        if gated and two_i % 2 != 0:
+            raise ValueError(f"gated w1's second dimension must be 2*inter (even), got {two_i}")
+        inter = two_i // 2 if gated else two_i
+        if tuple(w2.shape) != (num_experts, hidden, inter):
+            raise ValueError(
+                f"w2 must be [{num_experts}, {hidden}, {inter}], got {tuple(w2.shape)}"
+            )
 
     if topk_ids.dim() != 2:
         raise ValueError(f"topk_ids must be 2-D, got {tuple(topk_ids.shape)}")
@@ -1025,6 +898,15 @@ def fused_experts(
             f"topk_ids has {topk_ids.shape[0]} rows but hidden_states has {num_tokens} tokens"
         )
     top_k = topk_ids.shape[1]
+    # Generic routing observation: topk_ids is the standard MoE router output, so this
+    # stays model-free and is a no-op unless TILEINFER_MOE_STATS is enabled.  With an
+    # expert_map the ids are global; count against the global expert space.
+    route_experts = (
+        int(global_num_experts)
+        if global_num_experts and global_num_experts > 0
+        else int(num_experts)
+    )
+    moestats.observe(topk_ids, route_experts)
     if apply_router_weight_on_input and top_k != 1:
         raise ValueError(
             "apply_router_weight_on_input is only defined for top_k == 1 "
@@ -1093,9 +975,12 @@ def fused_experts(
             top_k,
             num_experts,
             compute,
+            weights_transposed,
         )
         if grouped_out is not None:
-            out = out + grouped_out
+            # ``grouped_out`` is already the fp32 top-k reduction; adding it to a freshly
+            # zeroed [tokens, hidden] buffer cost one extra 22 MB write per call.
+            out = grouped_out
             grouped_done = True
     if num_tokens and top_k and not grouped_done:
         # slot s -> its token idx; the expand is the same row expansion build_slot_layout uses
@@ -1137,7 +1022,10 @@ def fused_experts(
             for e in torch.unique(local[active]).tolist():
                 slots = torch.nonzero(active & (local == e), as_tuple=False).reshape(-1)
                 h = x_slot.index_select(0, slots)
-                gate_up = h @ w1[e].to(compute).T
+                if weights_transposed:
+                    gate_up = h @ w1[e].to(compute)
+                else:
+                    gate_up = h @ w1[e].to(compute).T
                 if gated:
                     if base_activation == "silu":
                         # ``silu_and_mul`` forms the product in fp32; right for both modes.
@@ -1151,7 +1039,7 @@ def fused_experts(
                 else:
                     # Non-gated Nemotron expert MLP: relu2(x) = relu(x)^2 (activation.py:144-146).
                     act = torch.relu(gate_up).square()
-                y = act @ w2[e].to(compute).T
+                y = act @ (w2[e].to(compute) if weights_transposed else w2[e].to(compute).T)
                 if apply_router_weight_on_input:
                     slot_out[slots] = y
                 else:
@@ -1179,15 +1067,16 @@ def fused_experts(
             raise ValueError(
                 f"w2_shared must be [{hidden}, {inter_s}], got {tuple(w2_shared.shape)}"
             )
-        shared = _swiglu(x @ w1_shared.to(compute).T) @ w2_shared.to(compute).T
-        if shared_gate_weight is not None:
-            gate_row = shared_gate_weight.reshape(-1)
-            if gate_row.numel() != hidden:
-                raise ValueError(
-                    f"shared_gate_weight must have {hidden} elements, got {gate_row.numel()}"
-                )
-            shared = shared * torch.sigmoid(x @ gate_row.to(compute)).unsqueeze(1)
-        out = out + shared
+        with timed("moe.shared"):
+            shared = _swiglu(x @ w1_shared.to(compute).T) @ w2_shared.to(compute).T
+            if shared_gate_weight is not None:
+                gate_row = shared_gate_weight.reshape(-1)
+                if gate_row.numel() != hidden:
+                    raise ValueError(
+                        f"shared_gate_weight must have {hidden} elements, got {gate_row.numel()}"
+                    )
+                shared = shared * torch.sigmoid(x @ gate_row.to(compute)).unsqueeze(1)
+            out = out + shared
     elif shared_gate_weight is not None:
         raise ValueError("shared_gate_weight requires w1_shared and w2_shared")
 

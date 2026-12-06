@@ -39,7 +39,9 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import tempfile
+import time
 import threading
 from typing import Any, Dict, Optional, Tuple
 
@@ -270,6 +272,59 @@ def verify_final_config(config: Any) -> None:
         )
 
 
+def _warm_scan_decay() -> None:
+    """Compile the fused decay kernels before the first request.
+
+    vLLM's own ``profile_run`` does not reach the batched scan path, so without this the
+    first request pays the JIT on the critical path: measured 2026-12-04, nc=4 -> nc=3 ->
+    nc=2, +8.2 s with an empty TileLang cache and +0.34 s with a warm one.
+
+    This runs at ``create_engine_config``: in-process, before any request, after the plan
+    has been verified.  It must never block startup.  Whether the device is initialised
+    this early is not guaranteed on every platform, so a failure here degrades to the old
+    behaviour (JIT on the first request) instead of failing the server.
+    """
+    raw = os.environ.get("TILEINFER_SCAN_DECAY_WARMUP", "1").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return
+    try:
+        from ..providers.capability.state import scan_diag256
+
+        if not scan_diag256.enabled():
+            return  # fusion is off in this deployment: compiling would be pure startup cost
+        start = time.perf_counter()
+        count = scan_diag256.warmup()
+        message = (
+            f"TileInfer: scan_diag256 warmup compiled {count} kernels "
+            f"in {time.perf_counter() - start:.1f} s"
+        )
+        logger.info(message)
+        # Same reason as ``install.py``: this runs before vLLM installs its log handlers on
+        # the API-server path, so the logger record can be dropped.  Start-up cost must be
+        # visible to ops, so the stderr line is the contract.
+        print(f"[tileinfer] {message}", file=sys.stderr, flush=True)
+    except Exception as exc:  # noqa: BLE001 - warmup must never block startup
+        logger.warning("TileInfer: scan_diag256 warmup skipped (%s)", exc)
+
+    # The fused epilogue compiles on the same critical path: without this the first
+    # batched chunk pays ~1.4 s of JIT inside the serving step.
+    try:
+        from ..providers.capability.state import scan_epilogue
+
+        if not scan_epilogue.enabled():
+            return
+        start = time.perf_counter()
+        count = scan_epilogue.warmup()
+        message = (
+            f"TileInfer: scan_epilogue warmup compiled {count} kernels "
+            f"in {time.perf_counter() - start:.1f} s"
+        )
+        logger.info(message)
+        print(f"[tileinfer] {message}", file=sys.stderr, flush=True)
+    except Exception as exc:  # noqa: BLE001 - warmup must never block startup
+        logger.warning("TileInfer: scan_epilogue warmup skipped (%s)", exc)
+
+
 def arm() -> Dict[str, Any]:
     """Wrap ``EngineArgs`` once per process.  Never raises: returns a status record."""
     global _ARMED
@@ -303,6 +358,7 @@ def arm() -> Dict[str, Any]:
     def create_engine_config(self: Any, *args: Any, **kwargs: Any) -> Any:
         config = original_engine(self, *args, **kwargs)
         verify_final_config(config)
+        _warm_scan_decay()
         return config
 
     create_model_config._tileinfer_autostart = True  # type: ignore[attr-defined]

@@ -27,10 +27,17 @@ Scope and honesty
 
 from __future__ import annotations
 
-from typing import Iterable, List, Optional, Sequence, Tuple
+import os
+import weakref
+
+from functools import lru_cache
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
+
+from tileinfer.observ.phase import timed_fn
+from . import scan_diag256, scan_epilogue, scan_full
 
 __all__ = [
     "causal_conv1d_fn",
@@ -48,6 +55,77 @@ def _as_int_list(value: Optional[Iterable], *, device: torch.device) -> List[int
     return [int(v) for v in value]
 
 
+#: Largest physical chunk the prefill scan merges into one `_chunk_output` call.
+#: 256 is the measured optimum on the target geometry; the environment override is
+#: for tuning, not a serving default.
+_MAX_SCAN_CHUNK = max(32, int(os.environ.get("TILEINFER_SCAN_MAX_CHUNK", "256")))
+
+#: Multi-chunk batching for the prefill scan.  A single call processes ``nc``
+#: equal-length, adjacent chunks of one sequence at once: only the state recurrence links
+#: them, everything else (decay matrix, diagonal GEMM, read-out) is independent.  Three
+#: properties make it safe to enable: the per-chunk arithmetic and its order are identical
+#: (bit-exact, see ``_chunks_output``), groups are only formed for equal-length chunks, and
+#: the memory guard is pure arithmetic on the shape -- no device query, no stream sync.
+#:
+#: Payoff is a fixed per-call cost, so it only shows up when chunks are long: measured -22%
+#: on the scan at T=256 for 8 concurrent 8K/4K requests, and -28% for one 32K/128K prefill
+#: (TTFT -9% to -13%).  It is not a win at T=128, where the whole-chunk fused kernel
+#: already covers a chunk with one launch, so t < 192 never batches.
+_SCAN_BATCH_NC_MAX = 4
+_SCAN_BATCH_MIN_T = 192
+#: One ``[H, nc, T, T]`` float32 decay matrix.  Both the exp buffer and the decayed
+#: copy are live at once, so the guard leaves room for a second one.
+_SCAN_BATCH_BYTES = 600 << 20
+
+
+
+def _scan_full_enabled() -> bool:
+    """Whole-chunk fused scan on/off; read per chunk so a test can toggle it."""
+    raw = os.environ.get("TILEINFER_SCAN_FULL", "1").strip().lower()
+    return raw not in {"", "0", "false", "no", "off"}
+
+
+def _scan_batch_nc() -> int:
+    """Batching width from the environment; 1 means "do not batch".
+
+    On by default.  Measured on C4 (card 3, device timing), batch on vs off, in both
+    serving regimes:
+
+    * 8 concurrent, 8K and 4K: 8K 36.8 -> 40.4 tok/s (+9.7%), scan 2.35 s -> 1.85 s, n=3
+      interleaved pairs; the per-run ranges do not overlap (off 35.7-37.5, on 39.7-40.8).
+    * one request, 32K and 128K prefill at b2048 and b16384: TTFT -8.7% to -13.0%, scan
+      -28%, peak HBM unchanged.  Hit rate is 97-99% there, not lower: a single long
+      sequence is almost entirely full 256-token chunks (the misses are the partial head
+      and tail chunks).
+
+    It applies when a call has at least two adjacent, equal-length chunks of one sequence
+    with t >= 192.  T=128 keeps the fused whole-chunk kernel, and z /
+    return_intermediate_states keep the serial path.  Read per call, not at import, so a
+    serving process or a test can toggle it.  The cap is fixed at 4: nc=8 is
+    bandwidth-bound and slower.
+    """
+    raw = os.environ.get("TILEINFER_SCAN_BATCH", "1").strip().lower()
+    if raw in {"", "0", "false", "no", "off"}:
+        return 1
+    try:
+        return max(1, min(_SCAN_BATCH_NC_MAX, int(os.environ.get("TILEINFER_SCAN_BATCH_NC", "4"))))
+    except ValueError:
+        return _SCAN_BATCH_NC_MAX
+
+
+def _scan_batch_width(limit: int, t: int, h: int) -> int:
+    """Largest ``nc <= limit`` whose ``[h, nc, t, t]`` fp32 matrix fits the budget.
+
+    Arithmetic on the shape only.  ``torch.npu.mem_get_info()`` costs ~1 ms per call and
+    synchronises the stream, which is more than the batch saves; the size bound is enough
+    because the widest group at the target geometry (h=64, t=256, nc=4) is 67 MB.
+    """
+    nc = limit
+    while nc > 1 and h * nc * t * t * 4 > _SCAN_BATCH_BYTES:
+        nc -= 1
+    return nc
+
+
 def _repeat_groups(x: torch.Tensor, nheads: int) -> torch.Tensor:
     """[T, G, N] -> [T, H, N], head ``h`` using group ``h // (H/G)``."""
     groups = x.shape[1]
@@ -58,12 +136,47 @@ def _repeat_groups(x: torch.Tensor, nheads: int) -> torch.Tensor:
     return x.repeat_interleave(nheads // groups, dim=1)
 
 
+#: fp32 copies of the mamba2 constants (``A``, ``D``), keyed by ``id()`` and validated with a
+#: weakref identity check.  ``A`` and ``D`` are ``nn.Parameter``s that never change after load,
+#: yet ``_chunk_output``/``_chunks_output`` widened them to fp32 on *every* call: on the 8K
+#: profile that is ~2.9 k launches of a 64-element Cast, i.e. pure dispatch cost for a dtype
+#: conversion whose result is always the same tensor.  Caching is bit-identical because it is
+#: the same ``.to(float32)`` on the same bits; the weakref keeps a rebuilt parameter
+#: (``.to(device)``, reload, ``load_state_dict``) from reading a stale entry, and lets a freed
+#: one drop out instead of pinning device memory for the process lifetime.
+_CONST_FP32: Dict[int, Tuple[Any, torch.Tensor]] = {}
+
+
+def _fp32_const(t: torch.Tensor) -> torch.Tensor:
+    """``t`` in float32, converting once per parameter object (``work`` is always fp32)."""
+    if t.dtype is torch.float32:
+        return t
+    key = id(t)
+    hit = _CONST_FP32.get(key)
+    if hit is not None and hit[0]() is t:
+        return hit[1]
+    value = t.to(torch.float32)
+    _CONST_FP32[key] = (weakref.ref(t), value)
+    return value
+
+
 def _softplus_dt(dt: torch.Tensor, dt_bias: Optional[torch.Tensor], enabled: bool) -> torch.Tensor:
     if dt_bias is not None:
         dt = dt + dt_bias
     if enabled:
         dt = F.softplus(dt)
     return dt
+
+
+@lru_cache(maxsize=8)
+def _causal_mask(t: int, device: str) -> torch.Tensor:
+    """Lower-triangular bool mask, cached by shape/device.
+
+    Every chunk previously allocated and filled a [T,T] mask.  At T=256 that is a
+    small tensor but one extra fill/tril launch per chunk; the mask is immutable and
+    shape/device-keyed, so it is safe to reuse.
+    """
+    return torch.tril(torch.ones(t, t, device=device, dtype=torch.bool))
 
 
 def _chunk_output(
@@ -81,8 +194,8 @@ def _chunk_output(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """One logical chunk: math from the Mamba2 recurrence, vectorised over its tokens.
 
-    Returns ``(y, state_end)``.  ``state`` is the state *before* this chunk; ``y`` has the same
-    dtype as ``x`` and shape [T, H, P].
+    Returns ``(y, state_end)``.  ``state`` is the state *before* this chunk; ``y``
+    has the same dtype as ``x`` and shape [T, H, P].
     """
     t, h, p = x.shape
     n = B.shape[-1]
@@ -96,9 +209,7 @@ def _chunk_output(
     dtf = _softplus_dt(dt, dt_bias, dt_softplus)
     # NemotronH sets time_step_min=1e-3 even though vLLM passes dt_limit=(0, inf).
     dtf = torch.clamp(dtf, max(float(dt_limit[0]), 1e-3), float(dt_limit[1])).to(work)
-    af = A.to(work)
-    bf = _repeat_groups(B.to(work), h)
-    cf = _repeat_groups(C.to(work), h)
+    af = _fp32_const(A)          # dtype round-trip of a constant: see _fp32_const
     sf = state.to(work)
 
     # A * dt, and its inclusive prefix sum inside this logical chunk.
@@ -106,37 +217,253 @@ def _chunk_output(
     da_cs = torch.cumsum(da, dim=0)
 
     # x is discretised once; both the intra-chunk term and the state update use it.
-    xdt = xf * dtf[..., None]  # [T, H, P]
+    # Keep it head-major: the diagonal BMM consumes xdt_h directly, and the state
+    # update scales it in place, so no [T,H,P] transpose/view is needed.
+    xdt_h = xf.permute(1, 0, 2) * dtf.permute(1, 0)[..., None]  # [H, T, P]
 
     # Intra-chunk (diagonal block): G[t,s,h] = <C[t,h], B[s,h]>, masked to s <= t.
-    g = torch.einsum("thn,shn->hts", cf, bf)
-    diff = da_cs[:, None, :] - da_cs[None, :, :]  # [T, T, H]
-    causal = torch.tril(torch.ones(t, t, device=device, dtype=torch.bool))
-    # Mask before exp: the strict upper triangle can have a positive exponent that overflows
-    # to inf, and ``inf * False`` is NaN, not zero.
-    decay = torch.exp(diff.masked_fill(~causal[..., None], float("-inf")))
-    m = g * decay.permute(2, 0, 1)
-    y_diag = torch.einsum("hts,shp->thp", m, xdt)
+    #
+    # The diagonal GEMM is shared by every head in a group: B and C have G groups
+    # (8 for the 64-head target), so computing <C_i,B_j> once per group removes the
+    # 8x redundant first GEMM and shrinks the undecayed matrix from [H,T,T] to
+    # [G,T,T].  The decay mask is still per head because each head has its own dA.
+    groups = B.shape[1]
+    if groups <= 0 or h % groups or groups > h:
+        raise ValueError(f"mamba2 scan: {groups} B/C groups cannot serve {h} heads")
+    c0 = C.to(work)
+    b0 = B.to(work)
 
-    # Inter-chunk (off-diagonal block): read the incoming state with C * exp(dA_cs).
-    c_decay = cf * torch.exp(da_cs)[..., None]
-    y_off = torch.einsum("thn,hpn->thp", c_decay, sf)
+    if groups == h:
+        g_group = torch.einsum("thn,shn->hts", c0, b0)  # [H, T, T]
+    else:
+        g_group = torch.einsum("tgn,sgn->gts", c0, b0)  # [G, T, T]
+    da_h = da_cs.permute(1, 0).contiguous()  # [H, T]
 
-    y = y_diag + y_off
+    # Whole-chunk fusion: one cube kernel produces y_diag, y_off, the D/z
+    # epilogue and the chunk-end state, so the [T,T] decay matrix never reaches
+    # HBM and each chunk costs one adapter call instead of several torch ops.
+    y_h = torch.empty((h, t, p), dtype=x.dtype, device=device)
+    state_out = torch.empty((h, p, n), dtype=work, device=device)
+    full_fused = (
+        _scan_full_enabled()
+        and x.dtype == torch.bfloat16
+        and scan_full.supported(t, h, p, n, sf, y_h)
+        and scan_full.available()
+    )
+    if full_fused:
+        has_z = z is not None
+        c_bf = C if (C.dtype == torch.bfloat16 and C.is_contiguous()) else C.to(torch.bfloat16).contiguous()
+        b_bf = B if (B.dtype == torch.bfloat16 and B.is_contiguous()) else B.to(torch.bfloat16).contiguous()
+        if D is None:
+            dvec = torch.zeros((h,), dtype=work, device=device)
+        else:
+            dvec = _fp32_const(D).reshape(h)   # dtype round-trip of a constant
+        try:
+            w = torch.exp(da_h[:, -1:] - da_h)
+            woff = torch.exp(da_h)
+            sdec = torch.exp(da_h[:, -1])
+            xh = x.permute(1, 0, 2).contiguous()
+            if has_z:
+                zh = z if z.is_contiguous() else z.contiguous()
+                zh = zh.permute(1, 0, 2).contiguous()
+            else:
+                zh = xh
+            scan_full.fused_into(
+                g_group, da_h, w, woff, sdec,
+                xdt_h.to(torch.bfloat16), c_bf, b_bf, sf,
+                xh, zh, dvec, y_h, state_out, has_z,
+            )
+            return y_h.permute(1, 0, 2), state_out
+        except Exception:
+            full_fused = False
+
+    y_diag_h = torch.empty((h, t, p), dtype=work, device=device)
+    g_all = g_group if groups == h else g_group.repeat_interleave(h // groups, dim=0)
+    diff = da_h[:, :, None] - da_h[:, None, :]  # [H, T, T]
+    causal = _causal_mask(t, str(device))
+    # Mask in place, then exp into the same buffer: both were separate
+    # 4M-element allocations before, and these kernels are MTE2/MTE3-bound.
+    diff.masked_fill_(~causal.unsqueeze(0), float("-inf"))
+    torch.exp(diff, out=diff)
+    g_all.mul_(diff)
+    torch.bmm(g_all, xdt_h, out=y_diag_h)
+
+    # Inter-chunk (off-diagonal block): C @ state, then scale by exp(dA_cs).
+    #
+    # Do not materialise the [T,H,N] repeat of C: reshape the group dimension into
+    # the batch and let matmul broadcast the shared C over the group's heads.  One
+    # 4-D matmul replaces repeat_interleave + a 2 MB elementwise scale + einsum.
+    rep = h // groups
+    cg = c0.permute(1, 0, 2).unsqueeze(1)  # [G, 1, T, N]
+    sg = sf.reshape(groups, rep, p, n).transpose(-1, -2)  # [G, rep, N, P]
+    y_off_h = torch.matmul(cg, sg).reshape(h, t, p)  # [H, T, P]
+    y_off_h.mul_(torch.exp(da_cs).permute(1, 0)[..., None])
+
+    y_diag_h.add_(y_off_h)
+    y = y_diag_h.permute(1, 0, 2)
     if D is not None:
-        df = D.to(work)
+        df = _fp32_const(D)          # dtype round-trip of a constant: see _fp32_const
         if df.dim() == 1:
             df = df[:, None]
         y = y + xf * df[None, :, :]
     if z is not None:
-        y = y * F.silu(z.to(work))
+        y.mul_(F.silu(z.to(work)))
+    y = y.to(x.dtype)
 
-    # State at the end of this chunk: decay the incoming state, add B-weighted xdt.
+    # State at the end of this chunk.  The same group-broadcast trick turns
+    # ``repeat_interleave(B)`` + einsum into one 4-D matmul:
+    #   state_add[g, h, p, n] = sum_t xdt[h,t,p] * B[t,g,n]
     state_decay = torch.exp(da_cs[-1])  # [H]
     weights = torch.exp(da_cs[-1][None, :] - da_cs)  # [T, H]
-    state_add = torch.einsum("th,thp,thn->hpn", weights, xdt, bf)
+    xdt_h.mul_(weights.permute(1, 0)[..., None])
+    xg = xdt_h.reshape(groups, rep, t, p).transpose(-1, -2)  # [G, rep, P, T]
+    bg = b0.permute(1, 0, 2).unsqueeze(1)  # [G, 1, T, N]
+    state_add = torch.matmul(xg, bg).reshape(h, p, n)  # [H, P, N]
     state_end = sf * state_decay[:, None, None] + state_add
-    return y.to(x.dtype), state_end
+    return y, state_end
+
+
+def _chunks_output(
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    state: torch.Tensor,
+    D: Optional[torch.Tensor],
+    dt_bias: Optional[torch.Tensor],
+    dt_softplus: bool,
+    dt_limit: Tuple[float, float],
+    nc: int,
+    t: int,
+    *,
+    dest: Optional[torch.Tensor] = None,
+    nseq: Optional[int] = None,
+) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
+    """``nc`` adjacent equal-length chunks in one call: [nc*T, H, P] -> ([nc*T, H, P], state).
+
+    Same arithmetic and the same operator order as ``_chunk_output`` applied ``nc`` times;
+    the chunks are stacked on a leading batch axis instead of concatenated on time.  That
+    removes the per-chunk Python and launch overhead (`nc` calls -> 1) while leaving every
+    per-chunk value identical.
+
+    Only the state carry crosses a chunk boundary.  It is linear, so the incoming state of
+    chunk ``k`` is the prefix ``s_1..s_{k-1}`` of ``s <- s*exp(dA_end) + xdt^T B``.
+    ``prefix[k]`` is the state **before** chunk ``k``: using the state after it shifts every
+    off-diagonal block by one chunk.  The recurrence is stepped as a plain scalar loop, not
+    by dividing cumulative products: the product of 8 chunks' ``exp(dA_end)`` underflows
+    (e^-152) and the division would lose the state entirely.  ``nc`` is at most 4 anyway,
+    so the loop is four matmuls, not a bottleneck.
+    """
+    h, p = x.shape[1], x.shape[2]
+    n = B.shape[-1]
+    groups = B.shape[1]
+    device = x.device
+    work = torch.float32
+
+    if groups <= 0 or h % groups or groups > h:
+        raise ValueError(f"mamba2 scan: {groups} B/C groups cannot serve {h} heads")
+    rep = h // groups
+
+    # The caller only batches contiguous chunks, so every view below is a reshape of one
+    # slab; reshape (not view) keeps the call safe if a caller ever passes a strided slice.
+    xv = x.reshape(nc, t, h, p)
+    dtv = dt.reshape(nc, t, h)
+    b0 = B.reshape(nc, t, groups, n).to(work)
+    c0 = C.reshape(nc, t, groups, n).to(work)
+
+    xf = xv.to(work)
+    # Same order as ``_chunk_output``: softplus/clamp in the caller's dtype, then widen.
+    dtf = _softplus_dt(dtv, dt_bias, dt_softplus)
+    dtf = torch.clamp(dtf, max(float(dt_limit[0]), 1e-3), float(dt_limit[1])).to(work)
+    af = _fp32_const(A)          # dtype round-trip of a constant: see _fp32_const
+    sf = state.to(work)
+
+    da = dtf * af[None, None, :]  # [nc, T, H]
+    da_cs = torch.cumsum(da, dim=1)
+    xdt = xf.permute(0, 2, 1, 3) * dtf.permute(0, 2, 1)[..., None]  # [nc, H, T, P]
+
+    if groups == h:
+        g_group = torch.einsum("bthn,bshn->bhts", c0, b0)  # [nc, H, T, T]
+    else:
+        g_group = torch.einsum("btgn,bsgn->bgts", c0, b0)  # [nc, G, T, T]
+    da_h = da_cs.permute(0, 2, 1).contiguous()  # [nc, H, T]
+
+    # Diagonal block.  The fused kernel keeps the [T,T] decay matrix in UB and never
+    # writes it: one pass instead of repeat_interleave + sub + mask + exp + mul + bmm.
+    # It is gated on nc >= 2 because at nc=1 the per-call adapter/dispatch cost cannot be
+    # amortised over enough tokens (that regime is what killed the T=128 decay kernel).
+    y_diag = None
+    # The decay fusion is gated on the batch width, not on the prompt length: with a
+    # single sequence it measures as a regression at every length we can test (+22.4 ms
+    # device at 1K, +14.0 at 2K, +7.5 at 4K, never positive), while at 8 sequences it is
+    # a clear win (-242 ms at conc8 8K).  ``nseq is None`` means a direct unit-test call
+    # into this helper; those keep the fused path so the kernel itself stays covered.
+    seqs_ok = nseq is None or nseq >= scan_diag256.min_seqs()
+    if nc >= 2 and seqs_ok and scan_diag256.enabled() and scan_diag256.available():
+        # The kernel wants a bf16 right operand.  xdt itself must stay fp32: the state
+        # update below reuses it and has to remain bit-identical, so the cast is a
+        # separate op here rather than a change to the producer.
+        xdt_bf = xdt.to(torch.bfloat16)
+        cand = torch.empty((nc, h, t, p), dtype=work, device=device)
+        if scan_diag256.try_fused_into(g_group, da_h, xdt_bf, cand, True):
+            y_diag = cand
+    if y_diag is None:
+        g_all = g_group if groups == h else g_group.repeat_interleave(rep, dim=1)
+        diff = da_h[:, :, :, None] - da_h[:, :, None, :]  # [nc, H, T, T]
+        causal = _causal_mask(t, str(device))
+        diff.masked_fill_(~causal[None, None], float("-inf"))
+        torch.exp(diff, out=diff)
+        g_all.mul_(diff)
+        y_diag = torch.bmm(g_all.reshape(nc * h, t, t), xdt.reshape(nc * h, t, p))
+        y_diag = y_diag.view(nc, h, t, p)
+
+    # Per-chunk state decay and the weights that fold the chunk into the state.
+    state_decay = torch.exp(da_cs[:, -1])  # [nc, H]
+    weights = torch.exp(da_cs[:, -1:] - da_cs)  # [nc, T, H]
+    xw = xdt * weights.permute(0, 2, 1)[..., None]
+    xg = xw.reshape(nc, groups, rep, t, p).transpose(-1, -2)  # [nc, G, rep, P, T]
+    bg = b0.permute(0, 2, 1, 3).unsqueeze(2)  # [nc, G, 1, T, N]
+    b_k = torch.matmul(xg, bg).reshape(nc, h, p, n)  # [nc, H, P, N]
+
+    prefix: List[torch.Tensor] = []
+    s = sf
+    for k in range(nc):
+        prefix.append(s)  # state *before* chunk k
+        s = s * state_decay[k][:, None, None] + b_k[k]
+    prefix_t = torch.stack(prefix, dim=0)  # [nc, H, P, N]
+
+    cg = c0.permute(0, 2, 1, 3).unsqueeze(2)  # [nc, G, 1, T, N]
+    sg = prefix_t.reshape(nc, groups, rep, p, n).transpose(-1, -2)  # [nc, G, rep, N, P]
+    y_off = torch.matmul(cg, sg).reshape(nc, h, t, p)
+    y_off.mul_(torch.exp(da_cs).permute(0, 2, 1)[..., None])
+
+    # Fused epilogue: one pass instead of ``add_`` + ``+D*x`` + ``to(bf16)`` + ``copy_``.
+    # Bit-identical to the torch order (verified element-for-element, with and without D:
+    # the product is rounded in its own pass so no FMA contraction can slip in) and 32.7 us
+    # cheaper per call at nc=4/T=256.  Only taken when the caller supplied a destination
+    # slab; the copy-out path below remains the fallback and the reference.
+    if dest is not None and scan_epilogue.enabled() and scan_epilogue.available():
+        dv = None if D is None else _fp32_const(D).reshape(-1)
+        if scan_epilogue.try_epilogue(y_diag, y_off, xv, dv, dest):
+            return None, s
+
+    y = y_diag.add_(y_off).permute(0, 2, 1, 3)  # [nc, T, H, P]
+    if D is not None:
+        df = _fp32_const(D)          # dtype round-trip of a constant: see _fp32_const
+        if df.dim() == 1:
+            df = df[:, None]
+        y = y + xf * df[None, None, :, :]
+    if dest is not None:
+        # Write the [nc,T,H,P] result straight into the caller's output slab.  ``copy_``
+        # fuses the fp32->x.dtype cast with the transpose store, so this replaces the old
+        # ``y.to(x.dtype)`` materialisation + ``reshape`` (which copied again, as a
+        # 12.5 M-element strided gather on the 8K profile: 3657 calls x 0.9 ms) plus the
+        # caller's ``out[...].copy_(y)``: one pass instead of three, and no y buffer.
+        # Bit-identical: same fp32 values, same round-to-nearest-even narrowing.
+        dest.copy_(y)
+        return None, s
+    return y.to(x.dtype).reshape(nc * t, h, p), s
 
 
 def _chunk_plan(
@@ -174,6 +501,39 @@ def _chunk_plan(
     return chunk_starts, chunk_ends, chunk_ids
 
 
+def _merged_chunks(
+    starts: Sequence[int],
+    ends: Sequence[int],
+    seqs: Sequence[int],
+    max_scan_chunk: int,
+    return_intermediate_states: bool,
+) -> List[Tuple[int, int, int]]:
+    """Fold adjacent same-sequence chunks into one logical chunk, up to ``max_scan_chunk``.
+
+    Pure metadata: the token order and the per-token arithmetic are unchanged, so this
+    only changes how many calls the scan makes.  Merging past an original chunk boundary
+    is illegal when the caller wants the state at every boundary, so it is skipped then.
+    """
+    merged: List[Tuple[int, int, int]] = []
+    i = 0
+    while i < len(starts):
+        start, end, seq = starts[i], ends[i], seqs[i]
+        if not return_intermediate_states:
+            while (
+                i + 1 < len(starts)
+                and seqs[i + 1] == seq
+                and starts[i + 1] == end
+                and ends[i + 1] - start <= max_scan_chunk
+            ):
+                i += 1
+                end = ends[i]
+        if end > start:
+            merged.append((start, end, seq))
+        i += 1
+    return merged
+
+
+@timed_fn("mamba2.chunk_scan")
 def mamba_chunk_scan_combined_varlen(
     x: torch.Tensor,
     dt: torch.Tensor,
@@ -216,6 +576,8 @@ def mamba_chunk_scan_combined_varlen(
         total,
         int(chunk_size),
     )
+    max_scan_chunk = _MAX_SCAN_CHUNK if not return_intermediate_states else int(chunk_size)
+    chunks = _merged_chunks(starts, ends, seqs, max_scan_chunk, return_intermediate_states)
 
     nseq = len(bounds) - 1
     state = torch.zeros((nseq, nheads, headdim, dstate), device=device, dtype=torch.float32)
@@ -229,11 +591,63 @@ def mamba_chunk_scan_combined_varlen(
         state = initial_states.to(torch.float32).clone()
 
     records: List[torch.Tensor] = []
-    for start, end, seq in zip(starts, ends, seqs):
-        if end <= start:
-            continue
+    # The scan is associative over token chunks, and the per-token arithmetic is unchanged;
+    # merging two adjacent 128-token chunks into one 256-token block halves the number of
+    # Python/kernel launches and gives the vector/matmul kernels a better shape.  This is only
+    # legal when the caller does NOT require the state at every original chunk boundary, which
+    # is why the merge lives in the step-scoped geometry above and is keyed by that flag too.
+    # z gate and per-chunk state records both need the chunk boundary intact, so neither
+    # can be batched; both stay on the per-chunk path.
+    batch_nc = 1 if (return_intermediate_states or z is not None) else _scan_batch_nc()
+    i = 0
+    while i < len(chunks):
+        start, end, seq = chunks[i]
         if seq < 0 or seq >= nseq:
             raise ValueError(f"chunk seq_idx={seq} outside [0, {nseq})")
+        t = end - start
+        nc = 1
+        if batch_nc > 1 and t >= _SCAN_BATCH_MIN_T:
+            # Same sequence, physically adjacent, identical length.  Length is what makes
+            # the stack legal, and real packs do produce 192/193/195 tails, so a group ends
+            # at the first chunk that does not match instead of padding.
+            while (
+                nc < batch_nc
+                and i + nc < len(chunks)
+                and chunks[i + nc][2] == seq
+                and chunks[i + nc][0] == start + nc * t
+                and chunks[i + nc][1] - chunks[i + nc][0] == t
+            ):
+                nc += 1
+            nc = _scan_batch_width(nc, t, nheads)
+        if nc > 1:
+            span = nc * t
+            # Hand the scan the destination slab so it can store its result in place.
+            # Only a contiguous row slice can be viewed as [nc,T,H,P]; a strided caller
+            # output keeps the old copy-out path rather than forcing a re-layout here.
+            try:
+                dest = out[start : start + span].view(nc, t, nheads, headdim)
+            except RuntimeError:
+                dest = None
+            y, state[seq] = _chunks_output(
+                x[start : start + span],
+                dt[start : start + span],
+                A,
+                B[start : start + span],
+                C[start : start + span],
+                state[seq],
+                D,
+                dt_bias,
+                dt_softplus,
+                dt_limit,
+                nc,
+                t,
+                dest=dest,
+                nseq=nseq,
+            )
+            if y is not None:
+                out[start : start + span].copy_(y)
+            i += nc
+            continue
         y, state[seq] = _chunk_output(
             x[start:end],
             dt[start:end],
@@ -250,6 +664,7 @@ def mamba_chunk_scan_combined_varlen(
         out[start:end].copy_(y)
         if return_intermediate_states:
             records.append(state[seq].clone().to(state_dtype or torch.float32))
+        i += 1
 
     if return_intermediate_states:
         if records:
@@ -270,6 +685,7 @@ def _apply_activation(x: torch.Tensor, activation: object) -> torch.Tensor:
     raise ValueError(f"unsupported causal-conv activation {activation!r}")
 
 
+@timed_fn("mamba2.conv_prefill")
 def causal_conv1d_fn(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -528,6 +944,7 @@ def _causal_conv1d_update_capture(
     return out.to(x.dtype)
 
 
+@timed_fn("mamba2.conv_decode")
 def causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -1083,6 +1500,7 @@ def _selective_state_update_capture(
         _write_state_slots(state, dst_slots, state_in, null_block_id)
 
 
+@timed_fn("mamba2.state_update")
 def selective_state_update(
     state: torch.Tensor,
     x: torch.Tensor,

@@ -1,0 +1,77 @@
+{
+ "hardware_measured": {
+  "device": "Ascend950PR",
+  "hbm_copy_gbps": 1221.8,
+  "bf16_matmul_tflops": 371.71,
+  "fp32_matmul_tflops": 23.6,
+  "note": "microbench, large tensors; not official peak"
+ },
+ "assumptions": {
+  "mamba": {
+   "heads": 64,
+   "headdim": 64,
+   "dstate": 128,
+   "inner_chunk": 128,
+   "layers": 23
+  },
+  "moe": {
+   "hidden": 2688,
+   "inter": 1856,
+   "top_k": 6,
+   "experts": 128,
+   "layers": 23
+  },
+  "attention": {
+   "layers": 6,
+   "heads": 32,
+   "headdim": 128
+  },
+  "scheduler_chunk_tokens": 2048,
+  "scheduler_chunks_128k": 63
+ },
+ "scan": {
+  "per_inner_chunk_flops_G": 0.671,
+  "inner_chunk_tokens": 128,
+  "flops_per_4k_T": 0.494,
+  "achieved_tflops": 1.55,
+  "fp32_peak_utilization_pct": 6.6,
+  "bf16_peak_utilization_pct": 0.42,
+  "estimated_bytes_per_chunk_MB": 6.4,
+  "achieved_gbps": 15.0,
+  "hbm_utilization_pct": 1.2,
+  "flops_128k_actual_prompt_T": 15.44,
+  "achieved_128k_tflops": 1.56
+ },
+ "moe": {
+  "flops_per_token_per_layer_G": 0.1197,
+  "flops_4k_T": 11.28,
+  "achieved_4k_tflops": 92.4,
+  "achieved_128k_tflops": 69.3,
+  "bf16_peak_utilization_4k_pct": 24.9,
+  "bf16_peak_utilization_128k_pct": 18.6,
+  "active_expert_weight_bytes_per_chunk_GB": 2.75,
+  "hbm_gbps_if_active_only": 34.6,
+  "hbm_gbps_if_full_weights": 739,
+  "flops_128k_actual_prompt_T": 352.5
+ },
+ "attention": {
+  "flops_4k_T": 0.825,
+  "flops_128k_T": 844.4,
+  "ideal_bf16_s_at_peak_128k": 2.17,
+  "flops_128k_actual_prompt_T": 805.3,
+  "measured_module_128k_s": 2.849,
+  "measured_core_128k_s": 2.736,
+  "achieved_full_tflops": 294.3,
+  "full_peak_utilization_pct": 79.2,
+  "causal_half_utilization_pct": 39.6,
+  "old_uninstrumented_residual_s": 4.722,
+  "note": "The old 4.722 s residual was not missing time; it contained 2.849 s of attention plus ~1.87 s of other ops/API. Generic op timing now measures attention directly."
+ },
+ "conclusion": [
+  "scan is not HBM-bound and not FP32/BF16-peak-bound; at 1.56 TFLOP/s it is implementation/latency-bound (many 128-token small ops, Python chunk loop). It is the largest time and the lowest-utilization target; optimize by fusion/fewer calls/chunk tuning.",
+  "MoE is at ~18.6-24.9% of measured BF16 peak and its selected-weight bandwidth is low; it is a plausible compute/implementation target, but the exact bytes depend on grouped-GEMM weight reuse and must be measured.",
+  "Attention is measured now: 2.849 s module / 2.736 s core at 128K. The full-causal upper bound is 805 TFLOP, i.e. ~294 TFLOP/s or 79% of measured BF16 peak (a causal-half estimate is ~40%). It is not the first rewrite target, though vendor internals are still one scope.",
+  "conv device is fast; host 10.5 s is dispatch/sync, so a hardware roofline is the wrong tool for it."
+ ],
+ "caveat": "These are first-order estimates for the torch implementation; grouped-GEMM data movement and vendor attention internals are not yet counted directly."
+}

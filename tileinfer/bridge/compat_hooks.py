@@ -65,6 +65,20 @@ HOOKS: Dict[str, CompatHook] = {
         delete_when="vllm-ascend ships the non-gated relu2 expert MLP",
         evidence="docs/notes/m5-nemotron-mamba2-ops.md",
     ),
+    "nemotron_gated_rmsnorm": CompatHook(
+        name="nemotron_gated_rmsnorm",
+        kind="monkeypatch",
+        target="vllm.model_executor.layers.mamba.mamba_mixer2.Mixer2RMSNormGated.forward_native",
+        installer="tileinfer.bridge.nemotron_norm:install_gated_rmsnorm",
+        disable_env="TILEINFER_DISABLE_NEMOTRON_GATED_NORM",
+        delete_when="vllm-ascend ships a grouped gated RMSNorm op (npu_rms_norm is not one)",
+        evidence="docs/notes/m5-nemotron-mamba2-ops.md",
+        notes=(
+            "grouped norm as one npu_rms_norm over [..., groups, group_size]: 34.0 us/call "
+            "cheaper at T=2048.  Not bit-identical (weight is applied before the narrowing "
+            "instead of after); held to the 4.883e-4 relative gate pending a C2 check"
+        ),
+    ),
     "nemotron_shared_alias": CompatHook(
         name="nemotron_shared_alias",
         kind="monkeypatch",

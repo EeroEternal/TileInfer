@@ -1,0 +1,135 @@
+{
+ "captured_at": "2026-12-02T15:05:00+08:00",
+ "instrumentation": {
+  "module": "tileinfer/observ/opprofile.py",
+  "install": "bridge install() when TILEINFER_OP_TIMING is on",
+  "wrappers": [
+   "vllm CustomOp.forward",
+   "vllm PluggableLayer.__call__",
+   "torch.nn.Module.__call__ (skips the two bases)"
+  ],
+  "scope_naming": "op.<ClassName>",
+  "clock": "TILEINFER_PHASE_TIMING=device; host timings also recorded",
+  "limits": [
+   "eager only; graph replay is not covered",
+   "vendor kernel internals are one scope",
+   "no shape/bytes/FLOPs metadata yet"
+  ]
+ },
+ "runs": {
+  "4K": {
+   "ttft_s": 0.5816,
+   "chunks": 2,
+   "scan_ms": 320.7,
+   "moe_ms": 130.22,
+   "attention_module_ms": 7.32,
+   "attention_core_ms": null,
+   "conv_ms": 25.99,
+   "other_api_ms": 97.4
+  },
+  "8K": {
+   "ttft_s": 1.0854,
+   "chunks": 4,
+   "scan_ms": 637.78,
+   "moe_ms": 235.26,
+   "attention_module_ms": 20.05,
+   "attention_core_ms": 12.93,
+   "conv_ms": 48.72,
+   "other_api_ms": 143.5
+  },
+  "32K": {
+   "ttft_s": 4.692,
+   "chunks": 16,
+   "scan_ms": 2512.43,
+   "moe_ms": 1302.14,
+   "attention_module_ms": 204.48,
+   "attention_core_ms": 175.94,
+   "conv_ms": 174.79,
+   "other_api_ms": 498.2
+  },
+  "128K": {
+   "ttft_s": 20.499,
+   "chunks": 63,
+   "scan_ms": 9883.18,
+   "moe_ms": 5089.55,
+   "attention_module_ms": 2848.86,
+   "attention_core_ms": 2735.69,
+   "conv_ms": 730.41,
+   "other_api_ms": 1946.9
+  }
+ },
+ "top_ops_128k": [
+  {
+   "scope": "op.NemotronHForCausalLM",
+   "total_ms": 20234.39,
+   "calls": 63,
+   "mean_ms": 321.181
+  },
+  {
+   "scope": "mamba2.chunk_scan",
+   "total_ms": 9883.18,
+   "calls": 1449,
+   "mean_ms": 6.821
+  },
+  {
+   "scope": "moe.fused_experts",
+   "total_ms": 5089.55,
+   "calls": 1449,
+   "mean_ms": 3.512
+  },
+  {
+   "scope": "op.NemotronHAttention",
+   "total_ms": 2848.86,
+   "calls": 378,
+   "mean_ms": 7.537
+  },
+  {
+   "scope": "op.Attention",
+   "total_ms": 2735.69,
+   "calls": 378,
+   "mean_ms": 7.237
+  },
+  {
+   "scope": "moe.gmm_gate_up",
+   "total_ms": 1733.87,
+   "calls": 1449,
+   "mean_ms": 1.197
+  },
+  {
+   "scope": "moe.gmm_down",
+   "total_ms": 1660.47,
+   "calls": 1449,
+   "mean_ms": 1.146
+  },
+  {
+   "scope": "moe.combine",
+   "total_ms": 843.64,
+   "calls": 1449,
+   "mean_ms": 0.582
+  },
+  {
+   "scope": "mamba2.conv_prefill",
+   "total_ms": 730.41,
+   "calls": 1449,
+   "mean_ms": 0.504
+  },
+  {
+   "scope": "op.AscendMergedColumnParallelLinear",
+   "total_ms": 488.49,
+   "calls": 1449,
+   "mean_ms": 0.337
+  }
+ ],
+ "findings": [
+  "Before generic op timing, attention was inside the 4.7 s uninstrumented residual. After it, attention is 2.849 s at 128K (core 2.736 s); the residual is about 1.9 s, not a 4.7 s unknown.",
+  "The highest-time low-utilization target remains scan: 9.883 s at 128K, ~1.56 TFLOP/s, 6.6% of measured FP32 peak.",
+  "MoE is next: 5.090 s at 128K, ~69.3 TFLOP/s, 18.6% of measured BF16 peak.",
+  "Attention is not low-utilization: full-causal upper bound 805 TFLOP / 2.736 s = 294 TFLOP/s (79% of measured BF16 peak); a causal-half estimate is ~40%. It is not the first rewrite target.",
+  "Generic wrappers added no measurable overhead outside noise at 8K/32K/128K (1.088->1.085, 4.758->4.692, 20.431->20.499 s); 4K 0.551->0.582 s is noisy and includes startup/warmup."
+ ],
+ "caveats": [
+  "The module wrapper covers high-level modules, not vendor kernel internals (QK/softmax/AV/KV).",
+  "Graph replay does not execute Python module calls; these numbers are eager.",
+  "Roofline FLOPs/bytes are first-order estimates from model geometry; grouped-GEMM actual weight traffic is not directly counted."
+ ]
+}

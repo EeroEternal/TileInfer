@@ -1,0 +1,96 @@
+{
+  "date": "2026-12-02",
+  "scope": "Nemotron-3.5-30B-A3B / Mamba2 chunk_scan, single request, eager, max_tokens=1, default max_num_batched_tokens=2048",
+  "before": {
+    "ttft_s": {
+      "4k": 0.582,
+      "8k": 1.085,
+      "32k": 4.692,
+      "128k": 20.499
+    },
+    "chunk_scan_ms": {
+      "4k": 321.0,
+      "8k": 638.0,
+      "32k": 2512.0,
+      "128k": 9883.0
+    },
+    "scan_calls": {
+      "4k": 46,
+      "8k": 92,
+      "32k": 368,
+      "128k": 1449
+    }
+  },
+  "after": {
+    "ttft_s": {
+      "4k": 0.43996262400469277,
+      "8k": 0.8282364780025091,
+      "32k": 3.847,
+      "128k": 18.028
+    },
+    "chunk_scan_ms": {
+      "4k": 202.556,
+      "8k": 393.486,
+      "32k": 1594.024,
+      "128k": 6777.349
+    },
+    "scan_calls": {
+      "4k": 46,
+      "8k": 92,
+      "32k": 368,
+      "128k": 1449
+    }
+  },
+  "improvement_pct": {
+    "ttft": {
+      "4k": 24.4,
+      "8k": 23.7,
+      "32k": 18.0,
+      "128k": 12.1
+    },
+    "chunk_scan": {
+      "4k": 36.9,
+      "8k": 38.3,
+      "32k": 36.5,
+      "128k": 31.4
+    }
+  },
+  "changes": [
+    "G layout [T,T,H] instead of [H,T,T]; remove non-contiguous permuted multiply",
+    "materialize state_weighted = xdt * weights[...,None] before the two-operand state einsum",
+    "merge adjacent 128-token scan chunks into up to 256 tokens when return_intermediate_states=False"
+  ],
+  "root_cause_evidence": {
+    "baseline_profile": "torch_npu.profiler Level1, /tmp/chunk-scan-prof",
+    "baseline_total_device_us": 3848.474,
+    "baseline_mul_us": 2002.459,
+    "baseline_mul_share_pct": 52.0,
+    "baseline_top_mul": "1M-element [H,T,T] multiply, 75.76 us average",
+    "baseline_bmm_us": 534.356,
+    "baseline_bmm_share_pct": 13.9,
+    "msprof_hbm_estimate_per_128_chunk_mb": {
+      "read": 30.0,
+      "write": 7.8,
+      "note": "aggregated op_summary main-memory bandwidth x duration; logical 6.4 MB is a lower bound"
+    },
+    "msprof_avg_main_mem_bw_gbs": 45.1,
+    "peak_hbm_gbs": 1221.8
+  },
+  "correctness": {
+    "tests": "test_mamba2_ops.py 15 passed; combined test_mamba2_ops/test_mamba2_dt_floor/test_nemotron_offline/test_nemotron_c3_metrics rc=0",
+    "merge_numeric_check_8k_style_synthetic": {
+      "y_max_abs": 0.0078125,
+      "state_max_abs": 4.887580871582031e-06
+    }
+  },
+  "limitations": [
+    "Optimization is limited to chunk_scan; MoE/conv/attention unchanged",
+    "Merged 256-token chunks change floating-point order at chunk boundaries; only used when return_intermediate_states=False",
+    "C4 8-way long-context throughput still not met; do not mark servable"
+  ],
+  "graph_smoke": {
+    "scenario": "prefill4k",
+    "graph": true,
+    "ttft_s": 0.5399648629972944
+  }
+}
