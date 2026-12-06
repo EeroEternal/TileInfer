@@ -50,6 +50,9 @@ STRICT_ENV = "TILEINFER_BRIDGE_STRICT"
 MANIFEST_ENV = "TILEINFER_MANIFEST"
 AUDIT_ENV = "TILEINFER_AUDIT"
 AUDIT_DEFAULT_PATH = "/tmp/tileinfer-ops.json"
+PHASE_ENV = "TILEINFER_PHASE_TIMING"
+PHASE_PATH_ENV = "TILEINFER_PHASE_PATH"
+PHASE_DEFAULT_PATH = "/tmp/tileinfer-phase.json"
 _AUDIT_OFF = {"", "0", "false", "off", "no"}
 _AUDIT_DEFAULT = {"1", "true", "on", "yes"}
 
@@ -60,6 +63,14 @@ def _audit_path() -> Optional[str]:
     if raw.lower() in _AUDIT_OFF:
         return None
     return AUDIT_DEFAULT_PATH if raw.lower() in _AUDIT_DEFAULT else raw
+
+
+def _phase_path() -> Optional[str]:
+    """Where phase timing writes, or ``None`` when it is off (the default)."""
+    raw = os.environ.get(PHASE_ENV, "").strip()
+    if raw.lower() in _AUDIT_OFF:
+        return None
+    return os.environ.get(PHASE_PATH_ENV, "").strip() or PHASE_DEFAULT_PATH
 
 _LOCK = threading.Lock()
 _INSTALLED = False
@@ -227,6 +238,28 @@ def apply_plan(plan: Plan, *, source: str, axes=None) -> bool:
         metrics_path,
         int(instrumentation.get("dump_every_decode_steps", 500)),
     )
+
+    phase_path = _phase_path()
+    if phase_path:
+        try:
+            from ..observ import phase
+
+            phase.configure(phase_path)
+            _STATUS["phase"] = {
+                "path": phase_path,
+                "mode": os.environ.get(PHASE_ENV, ""),
+            }
+        except Exception as exc:  # a diagnostic must not break install
+            _STATUS["phase"] = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+
+    # Generic per-op coverage: wrap vLLM's CustomOp/PluggableLayer dispatch boundaries,
+    # not model classes.  Opt-in, and independent of the plan's provider choices.
+    try:
+        from ..observ import opprofile
+
+        _STATUS["op_timing"] = opprofile.install()
+    except Exception as exc:  # a diagnostic must not break install
+        _STATUS["op_timing"] = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
 
     # A plan built explicitly for candidate bring-up carries its own marker; the seam
     # reads it and still keeps the normal (no marker) path fail-closed.

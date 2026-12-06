@@ -202,3 +202,17 @@ def test_production_never_names_an_engine_locator() -> None:
         "production files outside bridge/ name engine locators as strings: "
         f"{offenders}. Move the engine-facing code into tileinfer/bridge/."
     )
+
+
+def test_production_package_has_no_top_level_kernels_tree() -> None:
+    """Capability kernels live under ``providers/capability/``, not a new L6 tree.
+
+    The optional research wheel owns ``tileinfer.kernels`` via its overlay; a
+    ``tileinfer/kernels`` directory in the production checkout silently shadows
+    that overlay and reintroduces a second kernel layout (the exact mistake the
+    provider refactor removed).
+    """
+    assert not (PACKAGE / "kernels").exists(), (
+        "put capability kernels under tileinfer/providers/capability/<capability>/; "
+        "tileinfer/kernels is research-overlay-only"
+    )

@@ -1,0 +1,27 @@
+{
+ "cell": "8K needle depth 0.9",
+ "prompt_tokens_local": 8193,
+ "hf_transformers_cpu": {
+  "max_new_tokens": 128,
+  "answer": "<|im_end|>",
+  "ok": false,
+  "elapsed_s": 208.3
+ },
+ "service_graph": {
+  "answer_head": "README text, no TIGER-7421",
+  "ok": false
+ },
+ "service_eager": {
+  "answer_head": "README text, no TIGER-7421",
+  "ok": false
+ },
+ "conclusion": "superseded: the old probe put the needle inside a code fence; HF failed on that malformed prompt. After the probe fix, the service answers 9/9; this file is retained only as before-fix evidence.",
+ "hf_transformers_cpu_chat_template": {
+  "max_new_tokens": 256,
+  "prompt_tokens": 8209,
+  "answer": "The code is 1234.<|im_end|>",
+  "ok": false,
+  "elapsed_s": 197.4
+ },
+ "historical": true
+}

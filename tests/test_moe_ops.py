@@ -1,4 +1,4 @@
-"""Contract tests for the torch MoE operators (``tileinfer/vllm/ops/moe.py``).
+"""Contract tests for the torch MoE operators (``tileinfer/providers/capability/moe.py``).
 
 Oracle policy
 -------------
@@ -10,10 +10,6 @@ against the loops below.
 
 What each op is pinned to
 -------------------------
-* ``topk_softmax``     softmax over all experts then top-k, ties to the **lower expert index**.
-                       Random logits are checked against ``torch.softmax`` + ``torch.topk`` (the
-                       task's stated oracle) on unambiguous rows, and every row's *value multiset*
-                       is checked exactly, so the tie rule is the only degree of freedom.
 * ``moe_align_block_size`` the padded slot layout: sentinel rule, per-expert contiguous runs that
                        are whole multiples of ``block_size``, zero slots for empty experts,
                        ``num_tokens_post_pad`` consistency, plus a brute-force expected layout and
@@ -46,33 +42,6 @@ BF16_TOL = dict(rtol=2e-2, atol=2e-2)
 # =============================================================================================
 # Oracles (independent of the module)
 # =============================================================================================
-
-
-def _oracle_topk_softmax_topk(logits: torch.Tensor, k: int):
-    """``torch.softmax`` over all experts then ``torch.topk`` - the task's stated oracle."""
-    probs = torch.softmax(logits.to(torch.float32), dim=-1)
-    values, ids = torch.topk(probs, k, dim=-1)
-    return values, ids
-
-
-def _oracle_topk_lower_index_wins(logits: torch.Tensor, k: int):
-    """Explicit "largest probability, ties to the lowest expert index" selection loop."""
-    probs = torch.softmax(logits.to(torch.float32), dim=-1)
-    picks = []
-    for t in range(probs.shape[0]):
-        row = probs[t].tolist()
-        chosen = []
-        for _ in range(k):
-            best = -1
-            for e in range(len(row)):
-                if e in chosen:
-                    continue
-                if best < 0 or row[e] > row[best]:
-                    best = e
-            chosen.append(best)
-        picks.append(chosen)
-    ids = torch.tensor(picks, dtype=torch.int64).reshape(probs.shape[0], k)
-    return probs.gather(1, ids), ids
 
 
 def _oracle_align(topk_ids: torch.Tensor, num_experts: int, block_size: int):
@@ -139,163 +108,6 @@ def _oracle_fused(
     return out
 
 
-def _fill_topk(logits: torch.Tensor, k: int):
-    tokens, experts = logits.shape
-    topk_weights = torch.empty((tokens, k), dtype=torch.float32)
-    topk_ids = torch.empty((tokens, k), dtype=torch.int32)
-    token_expert_indices = torch.empty((tokens, k), dtype=torch.int32)
-    moe_ops.topk_softmax(topk_weights, topk_ids, token_expert_indices, logits)
-    return topk_weights, topk_ids, token_expert_indices
-
-
-def _ambiguous_rows(probs: torch.Tensor, k: int) -> torch.Tensor:
-    """Rows where ``torch.topk``'s (unspecified) tie order could differ from ours."""
-    sorted_probs = probs.sort(dim=-1, descending=True).values
-    inside = (sorted_probs[:, :k].diff(dim=-1) == 0).any(dim=-1)
-    boundary = sorted_probs[:, k - 1] == sorted_probs[:, k]
-    return inside | boundary
-
-
-# =============================================================================================
-# topk_softmax
-# =============================================================================================
-
-
-@pytest.mark.parametrize("num_tokens,num_experts,k", [(64, 64, 8), (64, 64, 1), (16, 128, 8)])
-def test_topk_softmax_matches_softmax_topk(num_tokens, num_experts, k):
-    g = torch.Generator().manual_seed(0)
-    logits = torch.randn((num_tokens, num_experts), generator=g)
-    weights, ids, _ = _fill_topk(logits, k)
-    oracle_w, oracle_ids = _oracle_topk_softmax_topk(logits, k)
-
-    probs = torch.softmax(logits.to(torch.float32), dim=-1)
-    unambiguous = ~_ambiguous_rows(probs, k)
-    assert bool(unambiguous.any()), "test draws must contain unambiguous rows"
-
-    # Values: exactly the softmax probabilities of the picked experts (same multiset every row,
-    # so ordering ties cannot hide a wrong pick).
-    assert torch.equal(weights.sort(dim=-1).values, oracle_w.sort(dim=-1).values)
-    assert torch.equal(weights[unambiguous], oracle_w[unambiguous])
-    assert torch.equal(ids[unambiguous], oracle_ids[unambiguous].to(torch.int32))
-    assert ids.dtype == torch.int32 and weights.dtype == torch.float32
-
-
-def test_topk_softmax_ties_break_to_lower_expert_index():
-    # Deliberate ties: the two/three largest logits are identical, so only the tie rule decides.
-    cases = [
-        (torch.tensor([[2.0, 2.0, 2.0, 1.0, 0.5]]), 2, [0, 1]),
-        (torch.tensor([[3.0, 2.0, 2.0, 2.0]]), 2, [0, 1]),          # tie at the k boundary
-        (torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0]]), 3, [0, 1, 2]),  # uniform router
-        (torch.tensor([[-1.0, -1.0, -2.0]]), 1, [0]),               # tie for the maximum
-        (torch.tensor([[1.0, 1.0, 0.0], [0.0, 0.0, 0.0]]), 2, [[0, 1], [0, 1]]),
-    ]
-    for logits, k, expected in cases:
-        weights, ids, _ = _fill_topk(logits, k)
-        expected_ids = torch.tensor(expected, dtype=torch.int32).reshape(ids.shape)
-        assert torch.equal(ids, expected_ids), f"tie rule broke for {logits.tolist()}"
-        oracle_w, oracle_ids = _oracle_topk_lower_index_wins(logits, k)
-        assert torch.equal(ids, oracle_ids.to(torch.int32))
-        assert torch.equal(weights, oracle_w)
-
-
-def test_topk_softmax_k_equals_one_and_k_equals_num_experts():
-    g = torch.Generator().manual_seed(1)
-    logits = torch.randn((8, 8), generator=g)
-    probs = torch.softmax(logits, -1)
-    # k = 1: exactly the argmax
-    weights, ids, _ = _fill_topk(logits, 1)
-    assert torch.equal(ids.reshape(-1), probs.argmax(-1).to(torch.int32))
-    torch.testing.assert_close(weights.reshape(-1), probs.max(-1).values, **FP32_TOL)
-    # k = num_experts: the full sorted distribution, no expert lost
-    weights_all, ids_all, _ = _fill_topk(logits, 8)
-    torch.testing.assert_close(weights_all, probs.sort(dim=-1, descending=True).values, **FP32_TOL)
-    torch.testing.assert_close(weights_all.sum(-1), torch.ones(8), **FP32_TOL)
-    expected_ids = torch.arange(8, dtype=torch.int32).expand(8, 8)
-    assert torch.equal(ids_all.sort(dim=-1).values, expected_ids)
-
-
-def test_topk_softmax_large_256_expert():
-    g = torch.Generator().manual_seed(2)
-    logits = torch.randn((128, 256), generator=g) * 2.0
-    weights, ids, _ = _fill_topk(logits, 8)
-    oracle_w, oracle_ids = _oracle_topk_softmax_topk(logits, 8)
-    probs = torch.softmax(logits, -1)
-    unambiguous = ~_ambiguous_rows(probs, 8)
-    assert torch.equal(weights.sort(-1).values, oracle_w.sort(-1).values)
-    assert torch.equal(ids[unambiguous], oracle_ids[unambiguous].to(torch.int32))
-    # Top-8 of 256 experts: ids must be in range and distinct within a row.
-    assert int(ids.max()) < 256 and int(ids.min()) >= 0
-    for row in ids:
-        assert len(set(row.tolist())) == 8
-
-
-def test_topk_softmax_bf16_logits_match_fp32_oracle():
-    g = torch.Generator().manual_seed(3)
-    logits = (torch.randn((32, 64), generator=g) * 2.0).to(torch.bfloat16)
-    weights, ids, _ = _fill_topk(logits, 4)
-    # bf16 has an 8-bit mantissa, so 64 experts out of 16-bit values tie *constantly*: the tie rule
-    # is what makes this case well defined, hence the explicit lower-index oracle.
-    oracle_w, oracle_ids = _oracle_topk_lower_index_wins(logits, 4)
-    assert torch.equal(weights, oracle_w)
-    assert torch.equal(ids, oracle_ids.to(torch.int32))
-
-    # bf16 *output* buffer: documented tolerance (the op casts the fp32 probability down).
-    topk_weights = torch.empty((32, 4), dtype=torch.bfloat16)
-    topk_ids = torch.empty((32, 4), dtype=torch.int32)
-    indices = torch.empty((32, 4), dtype=torch.int32)
-    moe_ops.topk_softmax(topk_weights, topk_ids, indices, logits)
-    assert topk_weights.dtype == torch.bfloat16
-    torch.testing.assert_close(topk_weights.float(), oracle_w, **BF16_TOL)
-    assert torch.equal(topk_ids, oracle_ids.to(torch.int32))
-
-
-def test_topk_softmax_fills_token_expert_indices_both_modes():
-    g = torch.Generator().manual_seed(4)
-    logits = torch.randn((5, 6), generator=g)
-    k = 3
-    for mode in moe_ops.TOKEN_EXPERT_INDEX_MODES:
-        topk_weights = torch.empty((5, k), dtype=torch.float32)
-        topk_ids = torch.empty((5, k), dtype=torch.int32)
-        indices = torch.empty((5, k), dtype=torch.int32)
-        moe_ops.topk_softmax(
-            topk_weights, topk_ids, indices, logits, token_expert_index_mode=mode
-        )
-        tokens = torch.arange(5, dtype=torch.int32).unsqueeze(1).expand(5, k)
-        if mode == "token_expert":
-            expected = tokens * 6 + topk_ids
-        else:
-            expected = tokens
-        assert torch.equal(indices, expected), mode
-        # The ids themselves do not depend on the mode.
-        assert torch.equal(topk_ids, _oracle_topk_softmax_topk(logits, k)[1].to(torch.int32))
-
-
-def test_topk_softmax_renormalize_sums_to_one():
-    g = torch.Generator().manual_seed(5)
-    logits = torch.randn((16, 32), generator=g)
-    topk_weights = torch.empty((16, 4), dtype=torch.float32)
-    topk_ids = torch.empty((16, 4), dtype=torch.int32)
-    indices = torch.empty((16, 4), dtype=torch.int32)
-    moe_ops.topk_softmax(topk_weights, topk_ids, indices, logits, renormalize=True)
-    raw = torch.softmax(logits, -1).gather(1, topk_ids.to(torch.int64))
-    torch.testing.assert_close(topk_weights.sum(-1), torch.ones(16), **FP32_TOL)
-    torch.testing.assert_close(topk_weights, raw / raw.sum(-1, keepdim=True), **FP32_TOL)
-
-
-def test_topk_softmax_validation():
-    logits = torch.randn(4, 8)
-    weights = torch.empty(4, 2)
-    ids = torch.empty(4, 2, dtype=torch.int32)
-    indices = torch.empty(4, 2, dtype=torch.int32)
-    with pytest.raises(ValueError, match="2-D gating_output"):
-        moe_ops.topk_softmax(weights, ids, indices, logits.unsqueeze(0))
-    with pytest.raises(ValueError, match="top_k=9"):
-        moe_ops.topk_softmax(torch.empty(4, 9), torch.empty(4, 9, dtype=torch.int32),
-                            torch.empty(4, 9, dtype=torch.int32), logits)
-    with pytest.raises(ValueError, match="same shape"):
-        moe_ops.topk_softmax(torch.empty(4, 3), ids, indices, logits)
-    with pytest.raises(ValueError, match="token_expert_index_mode"):
-        moe_ops.topk_softmax(weights, ids, indices, logits, token_expert_index_mode="bogus")
 
 
 # =============================================================================================
@@ -479,27 +291,6 @@ def test_align_block_size_flat_and_2d_inputs_agree():
         assert torch.equal(x, y)
 
 
-def test_align_block_size_block_first_alias_matches():
-    g = torch.Generator().manual_seed(15)
-    topk_ids = torch.randint(0, 5, (6, 2), generator=g)
-    num_experts, block_size = 5, 4
-    counts = torch.bincount(topk_ids.reshape(-1), minlength=num_experts)
-    num_tiles = int(((counts + block_size - 1) // block_size).sum()) + 1
-    a_sorted = torch.full((num_tiles * block_size,), -1, dtype=torch.int32)
-    a_experts = torch.full((num_tiles,), -1, dtype=torch.int32)
-    a_npp = torch.full((1,), -1, dtype=torch.int32)
-    b_sorted = a_sorted.clone()
-    b_experts = a_experts.clone()
-    b_npp = a_npp.clone()
-    moe_ops.moe_align_block_size(topk_ids, num_experts, block_size, a_sorted, a_experts, a_npp)
-    moe_ops.moe_align_block_size_block_first(
-        topk_ids, block_size, num_experts, b_sorted, b_experts, b_npp
-    )
-    assert torch.equal(a_sorted, b_sorted)
-    assert torch.equal(a_experts, b_experts)
-    assert torch.equal(a_npp, b_npp)
-
-
 def test_align_block_size_validation():
     topk_ids = torch.tensor([[0, 1], [2, 9]], dtype=torch.int64)
     with pytest.raises(ValueError, match="num_experts=8"):
@@ -543,7 +334,7 @@ def test_align_block_size_validation():
 
 
 def _weights_and_ids(ids: torch.Tensor, seed: int) -> torch.Tensor:
-    """Positive router weights that sum to one per row (topk_softmax's output shape/dtype)."""
+    """Positive router weights that sum to one per row (the routed MoE's output shape/dtype)."""
     g = torch.Generator().manual_seed(seed)
     logits = torch.randn(ids.shape, generator=g)
     return torch.softmax(logits, dim=-1).float()
@@ -590,6 +381,29 @@ def test_fused_experts_non_gated_relu2_matches_per_token_loop():
             h = torch.relu(x[t] @ w1[e].T).square()
             ref[t] += weights[t, k] * (h @ w2[e].T)
     torch.testing.assert_close(out, ref, **FP32_TOL)
+
+
+def test_fused_experts_non_gated_pretransposed_matches_checkpoint_layout():
+    """The bridge's load-time pretranspose must be numerically identical to the checkpoint layout."""
+    g = torch.Generator().manual_seed(33)
+    hidden, inter, num_experts = 16, 12, 5
+    w1 = torch.randn((num_experts, inter, hidden), generator=g) * 0.05
+    w2 = torch.randn((num_experts, hidden, inter), generator=g) * 0.05
+    x = torch.randn((6, hidden), generator=g)
+    ids = torch.randint(0, num_experts, (6, 2), generator=g)
+    weights = _weights_and_ids(ids, 34)
+
+    expected = moe_ops.fused_experts(x, w1, w2, weights, ids, activation="relu2_no_mul")
+    out = moe_ops.fused_experts(
+        x,
+        w1.transpose(1, 2).contiguous(),
+        w2.transpose(1, 2).contiguous(),
+        weights,
+        ids,
+        activation="relu2_no_mul",
+        weights_transposed=True,
+    )
+    torch.testing.assert_close(out, expected, **FP32_TOL)
 
 
 def test_fused_experts_256_experts_top8():

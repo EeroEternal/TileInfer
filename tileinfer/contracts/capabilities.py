@@ -124,14 +124,6 @@ class RotaryContract(Protocol):
 
 
 @runtime_checkable
-class SamplingContract(Protocol):
-    """The sampling primitives that sit between logits and the next token."""
-
-    def topk_softmax(self, logits: Any, k: int, **kwargs: Any) -> Any:
-        """Return ``(weights, token_ids)`` for the top-``k`` entries of ``logits``."""
-
-
-@runtime_checkable
 class StateContract(Protocol):
     """The recurrent state of a linear-attention layer (conv + ssm)."""
 

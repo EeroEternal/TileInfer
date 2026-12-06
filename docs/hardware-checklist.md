@@ -493,46 +493,19 @@ checked 30 GDN layers, non-finite 0
 ## 9. MoE 路径：256 专家路由与 CPU oracle 在同一个 batch 上一致
 
 ```bash
-# 9.1 CPU oracle（已经在仓库里：256 专家的 topk_softmax + fused_experts 用例）
+# 9.1 CPU oracle（fused_experts 256 专家 / top-8 用例）
 python -m pytest tests/test_moe_ops.py -q -k "256" -p no:cacheprovider
 ```
 
-**期望输出**：`3 passed`（`test_topk_softmax_large_256_expert`、`test_fused_experts_256_experts_top8` 等）。
+**期望输出**：`1 passed`（`test_fused_experts_256_experts_top8`）。
 
-```bash
-# 9.2 设备 vs CPU：同一组 router logits，top-k 的 id 必须逐元素相等
-cat > /tmp/moe_route_probe.py <<'PY'
-import torch, torch_npu
-from tileinfer.providers.capability.moe import topk_softmax
+`topk_softmax` 的 torch 复刻已删除：Nemotron 的路由是 vendor `select_experts` 的
+sigmoid + renormalize + routed scaling，当前路径不调用 softmax 版 top-k；保留它只会
+增加未绑定的 ABI 面积和测试。
 
-torch.manual_seed(0)
-num_tokens, num_experts, top_k = 64, 256, 8      # 一个 decode batch 的几何
-logits = torch.randn(num_tokens, num_experts, dtype=torch.float32)
-
-def run(x):
-    w = torch.empty(num_tokens, top_k, dtype=torch.float32, device=x.device)
-    ids = torch.empty(num_tokens, top_k, dtype=torch.int32, device=x.device)
-    tei = torch.empty(num_tokens, top_k, dtype=torch.int32, device=x.device)
-    topk_softmax(w, ids, tei, x)
-    return w, ids, tei
-
-w_cpu, ids_cpu, _ = run(logits)
-w_npu, ids_npu, _ = run(logits.npu())
-print("ids equal:", torch.equal(ids_cpu, ids_npu.cpu()))
-print("weights max|diff|:", float((w_cpu - w_npu.cpu()).abs().max()))
-print("distinct experts used:", int(ids_cpu.unique().numel()), "/ 256")
-assert torch.equal(ids_cpu, ids_npu.cpu()), "routing 不一致 -> 先看 tie-break 与 logits 布局"
-assert float((w_cpu - w_npu.cpu()).abs().max()) < 1e-6
-print("OK")
-PY
-python /tmp/moe_route_probe.py
-```
-
-**期望输出**：`ids equal: True`、`weights max|diff|: <1e-7 量级>`、`distinct experts used` 接近 top_k × 行数
-（随机 logits 下 64×8=512 个槽位，去重后 200+）、`OK`。
-
-然后在**引擎里**再确认一次：步骤 7 的 top-1 token 与基线一致，就说明整条 `router → topk_softmax →
-moe_align_block_size → fused_experts → 共享专家` 链在真实 batch 上是通的（MoE 错一定改输出）。
+然后在**引擎里**再确认一次：步骤 7 的 top-1 token 与基线一致，就说明整条
+`vendor router → moe_align_block_size → fused_experts → 共享专家` 链在真实 batch 上是通的
+（MoE 错一定改输出）。
 
 **失败归因**
 

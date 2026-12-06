@@ -25,7 +25,6 @@ from .capabilities import (
     ProviderSpec,
     QuantContract,
     RotaryContract,
-    SamplingContract,
     StateContract,
 )
 from .gaps import Gap, GapReport
@@ -43,7 +42,6 @@ __all__ = [
     "ProviderSpec",
     "QuantContract",
     "RotaryContract",
-    "SamplingContract",
     "StateContract",
     "Gap",
     "GapReport",

@@ -163,15 +163,24 @@ python3 scripts/ti_trace.py run --preset smoke
 [acceptance](acceptance.md) 的流程采。`scripts/ti_trace.py` 与 `benchmarks/*.sh` 属于 v2
 对照（CUSTOM 后端 + 相位计时），**不是 v3 默认入口**，历史数据也不改写成 v3 结果。
 
-分段计时的环境变量（实现位于 research 发行版 `tileinfer/serving/phases.py`，生产包不含）：
+v3 的通用分段/算子计时在 `tileinfer/observ/phase.py`（生产包内，engine-free）：
 
 | 变量 | 作用 |
 |---|---|
-| `TILEINFER_PHASE_TIMING` | `0`/`1`/`host`/`device`/`both`，双时钟（host 用 `perf_counter`，device 用 `torch.npu.Event`） |
-| `TILEINFER_PHASE_OPS=detail` | 展开到算子级 |
-| `TILEINFER_PHASE_LEAF_LIMIT` | 叶子节点数量上限 |
-| `TILEINFER_PHASE_RESET_AFTER_S` | 定时重置窗口，避免长时间累积 |
-| `TILEINFER_PREFILL_TIMING` | 单独打 prefill 分段 |
+| `TILEINFER_PHASE_TIMING` | `0`/`1`/`host`/`device`/`both`；host 用 `perf_counter`，device 用 `torch.npu.Event` |
+| `TILEINFER_PHASE_PATH` | JSON 输出路径，默认 `/tmp/tileinfer-phase.json` |
+| `TILEINFER_OP_TIMING` | `1` 时在 bridge 启动时通用包装 vLLM `CustomOp.forward`、`PluggableLayer.__call__`、普通 `nn.Module.__call__`；scope 为 `op.<ClassName>`，不认模型名 |
+| `SIGUSR2` | dump 当前窗口并 reset；harness 用它先丢 warmup，再采测量窗口 |
+| `TILEINFER_MOE_STATS` | `1` 时在通用 `fused_experts` 边界统计 `topk_ids`：每专家 token 数、active experts、group 大小、倾斜度；默认关 |
+| `TILEINFER_MOE_STATS_PATH` | MoE 路由统计 JSON 路径，默认 `/tmp/tileinfer-moe-stats.json`；`SIGUSR1` dump，EngineCore 不依赖 `atexit` |
+
+`TILEINFER_OP_TIMING` 只提供**高层算子**覆盖：vendor kernel 内部仍是一个 scope，graph replay
+不执行 Python module call，因此这些数字是 eager 口径。需要 shape/bytes/FLOPs 时，由报告
+消费方按模型几何补算，不从 scope 名猜。
+
+`TILEINFER_PHASE_OPS=detail` / `TILEINFER_PHASE_LEAF_LIMIT` /
+`TILEINFER_PHASE_RESET_AFTER_S` / `TILEINFER_PREFILL_TIMING` 属于 v2 research 发行版的
+`serving/phases.py`，不是 v3 入口；不要把两套口径混用。
 
 **统计口径**：一律用中位数与 MAD 判异常（`|x − med| > 6 × 1.4826 × MAD`），**不要用均值与标准差**——
 均值会把"偶发一次 3 秒的编译"平摊成"一切正常"。

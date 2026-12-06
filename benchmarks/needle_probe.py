@@ -49,8 +49,14 @@ def build(tokenizer: object, seed: str, tokens: int, depth: float, needle: str, 
     filler_target = max(1, tokens - len(needle_ids) - len(question_ids))
     filler = (seed_ids * (filler_target // len(seed_ids) + 1))[:filler_target]
     at = int(max(0.0, min(1.0, depth)) * len(filler))
-    ids = filler[:at] + needle_ids + filler[at:]
-    text = tokenizer.decode(ids) + "\n\n" + question
+    # Insert on a paragraph boundary, not at an arbitrary token.  Slicing the seed at a
+    # token index can put the needle inside a Markdown code fence or mid-line; the model
+    # then treats it as code and the probe measures formatting, not retrieval.  This was
+    # the 8K depth=0.9 false failure: adding these newlines around the same needle made
+    # the same model answer TIGER-7421.
+    left = tokenizer.decode(filler[:at], skip_special_tokens=False).rstrip()
+    right = tokenizer.decode(filler[at:], skip_special_tokens=False).lstrip()
+    text = left + "\n\n" + needle + "\n\n" + right + "\n\n" + question
     return text, len(tokenizer.encode(text, add_special_tokens=False))
 
 

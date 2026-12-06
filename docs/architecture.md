@@ -151,9 +151,13 @@ legacy/                    # 冻结、不进 wheel、只减不增
 | `contracts/` | L3 | 9 类接口定义 | 不许 import 引擎 / NPU / 具体实现 | `legacy/v2/tileinfer/vllm/attn/` 里的 plan/run（与实现混在一起） |
 | `providers/` | L4 | 缺口实现 + 已验证的性能替换 + 声明（覆盖范围、可上图、并行度、证据） | 不许做决策、不许 import 决策层；**不许收没有端到端 A/B 证据的性能替换** | `kernels/`、`legacy/v2/tileinfer/vllm/ops/families/`（归档，按缺口取用，否则不碰） |
 | `bridge/` | L5 | 换表 / 包装方法 | 不许实现算法；不许被 L2/L3/L4/L6 import | `legacy/v2/tileinfer/vllm/`（整块，含平台层；只读归档） |
-| `kernels/` | L6 | 算子源码 | 不许 import 任何引擎符号 | `kernels/` ✅ |
+| `kernels/` | L6 | 算子源码（**仅 research overlay**） | 不许 import 任何引擎符号；生产树不得新建顶层 `tileinfer/kernels/` | `kernels/` ✅ |
 | `aot/` | L6 | 编译、缓存索引、命中检查 | 不许在请求路径上被调用 | 无 |
 | `observ/` | 横切 | 计时与计数 | 不许被实现层依赖（只能反向读） | `serving/phases.py` |
+
+> 生产 wheel 的能力算子属于 L4 实现细节，放在 `providers/capability/<capability>/`；
+> 顶层 `kernels/` 只存在于 `research/src/tileinfer/` overlay。生产 checkout 里出现
+> `tileinfer/kernels/` 会遮蔽 research overlay，并由 `tests/test_layer_deps.py` 守卫拒绝。
 
 仓库级目录（不属于上面任何一层，各自有硬规则）：
 

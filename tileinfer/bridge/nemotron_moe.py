@@ -92,11 +92,32 @@ def install_ascend_non_gated_experts() -> bool:
     original_apply = AscendUnquantizedFusedMoEMethod.apply
     original_process = AscendUnquantizedFusedMoEMethod.process_weights_after_loading
 
+    def _pretranspose(layer: Any) -> bool:
+        """Turn checkpoint [E,I,H]/[E,H,I] into the grouped GEMM's contiguous views once.
+
+        The per-step ``transpose(...).contiguous()`` costs a full read+write of every expert on
+        every decode step.  Doing it once at load keeps the decode weights contiguous, adds no
+        steady-state bytes, and needs no extra HBM after the old storage is released.
+        """
+        if getattr(layer, "_tileinfer_pretransposed", False):
+            return True
+        w1, w2 = layer.w13_weight, layer.w2_weight
+        if w1.dim() != 3 or w2.dim() != 3:
+            logger.warning("TileInfer OOT MoE: skip pretranspose for non-3D experts")
+            return False
+        new1 = w1.transpose(1, 2).contiguous()
+        new2 = w2.transpose(1, 2).contiguous()
+        layer.w13_weight.data = new1
+        layer.w2_weight.data = new2
+        layer._tileinfer_pretransposed = True
+        return True
+
     def process_weights_after_loading(self: Any, layer: Any) -> None:
         if getattr(getattr(layer, "moe_config", None), "is_act_and_mul", True) is False:
-            # Keep the checkpoint's [E, inter, hidden] and [E, hidden, inter] layout; the vendor
-            # transpose is for its grouped GEMM, which we are not calling for this layer.
+            # The vendor transpose is for its grouped GEMM, which this layer does not call;
+            # keep the checkpoint layout and pretranspose once for our grouped path.
             UnquantizedFusedMoEMethod.process_weights_after_loading(self, layer)
+            _pretranspose(layer)
             return
         return original_process(self, layer)
 
@@ -142,6 +163,7 @@ def install_ascend_non_gated_experts() -> bool:
                 apply_router_weight_on_input=apply_router_weight_on_input,
                 global_num_experts=num_experts,
                 expert_map=expert_map,
+                weights_transposed=bool(getattr(layer, "_tileinfer_pretransposed", False)),
             )
         else:
             out = fused_experts(
@@ -149,6 +171,7 @@ def install_ascend_non_gated_experts() -> bool:
                 activation=activation,
                 apply_router_weight_on_input=apply_router_weight_on_input,
                 global_num_experts=num_experts,
+                weights_transposed=bool(getattr(layer, "_tileinfer_pretransposed", False)),
             )
         return FusedExpertsResult(routed_out=out)
 

@@ -26,10 +26,13 @@ The six mechanisms and where each lives:
 
 from __future__ import annotations
 
+import sys
+import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import metrics
 from .results import InstallResult
+from ..observ import inference, phase
 
 
 class SeamResult(InstallResult):
@@ -55,6 +58,62 @@ class SeamResult(InstallResult):
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"SeamResult({self.name!r}, ok={self.ok}, detail={self.detail!r})"
+
+
+def _step_shape(scheduler_output: Any) -> tuple[str, int, int]:
+    """Return ``(kind, scheduled_tokens, scheduled_requests)`` for one engine step."""
+    scheduled = getattr(scheduler_output, "num_scheduled_tokens", None)
+    decode = bool(scheduled) and max(int(v) for v in scheduled.values()) <= 1
+    kind = "decode" if decode else "prefill"
+    tokens = sum(int(v) for v in scheduled.values()) if scheduled else 0
+    return kind, tokens, len(scheduled) if scheduled else 0
+
+
+def _maybe_hook_npu_step() -> None:
+    """Wrap vllm-ascend's runner lazily, at the first scheduler step.
+
+    Importing ``vllm_ascend.worker.model_runner_v1`` during bridge installation
+    triggers a circular import (``experts_selector`` -> ``device_op`` -> ops);
+    by the first scheduler step the module is already in ``sys.modules``, so the
+    class can be wrapped without importing it eagerly.
+    """
+    for mod_name in (
+        "vllm_ascend.worker.model_runner_v1",
+        "vllm_ascend.worker.v2.model_runner",
+    ):
+        mod = sys.modules.get(mod_name)
+        cls = getattr(mod, "NPUModelRunner", None) if mod is not None else None
+        if cls is None or getattr(cls, "_tileinfer_host_step_hooked", False):
+            continue
+        original = cls.execute_model
+
+        def timed_execute(
+            self: Any,
+            scheduler_output: Any,
+            *args: Any,
+            _original: Any = original,
+            **kwargs: Any,
+        ) -> Any:
+            kind, _tokens, _seqs = _step_shape(scheduler_output)
+            start = time.perf_counter()
+            try:
+                return _original(self, scheduler_output, *args, **kwargs)
+            finally:
+                inference.record_duration(kind, time.perf_counter() - start)
+
+        cls.execute_model = timed_execute
+        cls._tileinfer_host_step_hooked = True
+
+
+def _count_phase_step(scheduler_output: Any) -> None:
+    """One engine step; a batch whose largest scheduled count is 1 is decode."""
+    try:
+        kind, tokens, seqs = _step_shape(scheduler_output)
+        phase.count_step(kind)
+        inference.record_batch(kind, tokens, seqs)
+        _maybe_hook_npu_step()
+    except Exception:
+        pass
 
 
 def install_graph_hook() -> SeamResult:
@@ -94,9 +153,12 @@ def install_graph_hook() -> SeamResult:
                 graph_allowed = any(
                     getattr(item, "name", "") in {"FULL", "PIECEWISE"} for item in valid_modes
                 )
-            metrics.record_dispatch(
-                bool(uniform_decode), getattr(mode, "name", str(mode)), graph_allowed
-            )
+            mode_name = getattr(mode, "name", str(mode))
+            metrics.record_dispatch(bool(uniform_decode), mode_name, graph_allowed)
+            if mode_name == "NONE":
+                inference.record_graph(fallback=bool(uniform_decode) and graph_allowed)
+            else:
+                inference.record_graph(hit=True)
         except Exception:
             metrics.COUNTERS.errors += 1
         return mode, descriptor
@@ -106,6 +168,20 @@ def install_graph_hook() -> SeamResult:
 
     try:
         from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+
+        if not getattr(GPUModelRunner, "_tileinfer_step_hooked", False):
+            original_execute = GPUModelRunner.execute_model
+
+            def execute_model(self: Any, scheduler_output: Any, *args: Any, **kwargs: Any) -> Any:
+                # One call is one engine step.  This works in eager mode too, where
+                # CudagraphDispatcher.dispatch is bypassed entirely.
+                _count_phase_step(scheduler_output)
+                kind, tokens, seqs = _step_shape(scheduler_output)
+                with inference.step(kind, tokens=tokens, seqs=seqs):
+                    return original_execute(self, scheduler_output, *args, **kwargs)
+
+            GPUModelRunner.execute_model = execute_model
+            GPUModelRunner._tileinfer_step_hooked = True
 
         if not getattr(GPUModelRunner, "_tileinfer_capture_hooked", False):
             original_capture = GPUModelRunner.capture_model
@@ -126,7 +202,28 @@ def install_graph_hook() -> SeamResult:
     except Exception as exc:
         return SeamResult("graph_hook", False, f"capture wrapper unavailable: {exc}")
 
+
     CudagraphDispatcher._tileinfer_graph_hooked = True
+
+    # Eager mode bypasses CudagraphDispatcher.dispatch; the scheduler is the other
+    # place that sees exactly one object per engine step, and it does not depend on the
+    # NPU runner class (importing that early causes a vllm-ascend circular import).
+    try:
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        if not getattr(Scheduler, "_tileinfer_step_hooked", False):
+            original_schedule = Scheduler.schedule
+
+            def schedule(self: Any, *args: Any, **kwargs: Any) -> Any:
+                out = original_schedule(self, *args, **kwargs)
+                _count_phase_step(out)
+                return out
+
+            Scheduler.schedule = schedule
+            Scheduler._tileinfer_step_hooked = True
+    except Exception:
+        pass
+
     return SeamResult("graph_hook", True, "dispatch + capture counters installed")
 
 
