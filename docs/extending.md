@@ -74,7 +74,7 @@
 | 门 | 要求 |
 |---|---|
 | C1 | 真实权重能起服务并返回完整输出 |
-| C2 | 与厂商同配置教师强制 top-1/top-5 rank 一致；容差写进 manifest |
+| C2 | 与厂商同配置教师强制 top-1/top-5 rank 一致；容差写进 manifest。**算子级判据见 [`accuracy.md`](accuracy.md)：L1（p99.9 ≤1 ulp、max ≤2 ulp、且不劣于厂商）/ L2 框架容差 / D 确定性；跨实现逐位不是门禁** |
 | C3 | 图捕获 > 0、回退 = 0；`graph_safe=true` 必须是实测，不是"形状上可图" |
 | C4 | 同一窗口、同机同参、两臂都能部署的**端到端**配对 A/B，至少 4 对；达到声明阈值（默认 ≥1.03），不许用 op 级/kernel 级比值外推 |
 | 生命周期 | 先 `status="candidate"`，`evidence_level` 最多到 device-c3；C4 通过后才升 `default` |
@@ -201,7 +201,7 @@ compat hook、seam 都返回 `InstallResult(ok/installed/skipped/failed/detail)`
 | 覆盖范围（形状符号、精度、头部维度等） | `covers` 的每个键都参与匹配（`model_type` / `mixer` / head dim / state kernel / MoE 规模等）；manifest 缺该事实时 fail closed，`COVER_KEYS` 之外的键在 ProviderSpec 构造时直接报错 | 同左 |
 | 能否上图 | 不能上图的能力不能进稳态默认路径 | 同左 |
 | 并行度（支持哪些切分） | 现在只有单卡，但字段要留 | 同左 |
-| 证据编号 | **没有证据不许进默认路径**；有基线时证据里带同一窗口的比值 | 绝对数 + 与参考实现逐位/容差一致的记录 |
+| 证据编号 | **没有证据不许进默认路径**；有基线时证据里带同一窗口的比值 | 绝对数 + 按 [`accuracy.md`](accuracy.md) 的 L1/L2/D 记录（**跨实现不要求逐位**；必须附 ULP 或量级） |
 | **删除条件** | 什么条件下这条实现应该被删掉（通常是上游补齐了某能力） | 同左 |
 
 > `measured_ratio` 因此在无基线时**留空**，但**证据不能留空**。
