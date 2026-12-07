@@ -15,12 +15,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args or args[0] in {"-h", "--help"}:
         print(
             "usage: tileinfer <command> [options]\n\n"
+            "  tileinfer --version\n"
             "commands:\n"
             "  doctor            check versions, plan, layer guard, bridge and graph counters\n"
             "  plan build ...    build a deployment plan from a checkpoint config\n"
             "  plan show ...     print a plan\n"
             "  plan verify ...   check a plan against this machine\n"
         )
+        return 0
+    if args[0] in {"-V", "--version"}:
+        from .._version import __version__
+
+        print(f"tileinfer {__version__}")
         return 0
     if args[0] == "doctor":
         from .doctor import main as doctor_main

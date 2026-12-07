@@ -14,12 +14,17 @@ from ..contracts.manifest import ModelManifest
 from .lfm3_1_7 import LFM3_1_7
 from .muse_glimmer import MUSE_GLIMMER
 from .qwen3_6 import QWEN3_6
+from .qwen4 import QWEN4
 
 MANIFESTS: Dict[str, ModelManifest] = {
     QWEN3_6.manifest_id: QWEN3_6,
     QWEN3_6.arch: QWEN3_6,
     QWEN3_6.name: QWEN3_6,
     QWEN3_6.model_type: QWEN3_6,
+    QWEN4.manifest_id: QWEN4,
+    QWEN4.arch: QWEN4,
+    QWEN4.name: QWEN4,
+    QWEN4.model_type: QWEN4,
     LFM3_1_7.manifest_id: LFM3_1_7,
     LFM3_1_7.arch: LFM3_1_7,
     LFM3_1_7.name: LFM3_1_7,

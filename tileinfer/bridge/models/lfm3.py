@@ -38,9 +38,10 @@ def _patch_ascend_rope() -> str:
     except Exception:
         return "unavailable"
     try:
-        import vllm_ascend.worker.model_runner_v1 as model_runner
+        from tileinfer.bridge import compat
 
-        if hasattr(model_runner, "update_cos_sin"):
+        model_runner = compat.npu_runner_module()
+        if model_runner is not None and hasattr(model_runner, "update_cos_sin"):
             model_runner.update_cos_sin = lambda positions: None
     except Exception:
         pass

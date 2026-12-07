@@ -1,0 +1,115 @@
+"""Qwen4-35B-A3B - the in-service declaration for the Qwen4 stack.
+
+Numbers below are *model facts* from the checkpoint's ``config.json`` (40 layers = 30 GDN
+linear-attention + 10 full-attention, 16 Q / 2 KV heads at head_dim 256, 256 experts top-8,
+GDN 16 K / 32 V heads at 128/128, conv width 4, bf16, no quantization).  Qwen4 adds the
+Hyper-Connection entry mix (``hc_count=4`` residual streams, ``hc_lowrank=256``) on top of the
+Qwen3.6 skeleton; that mixer is **not** a declared capability yet - the fused kernel that will
+provide it is being validated in isolation first, so the plan deliberately keeps the vendor
+implementation for every capability it selects.
+
+The model implementation itself is the vendor's (``vllm_ascend/models/qwen4_exp``), so
+``model_impl``/``config_impl`` stay empty: TileInfer decides, it does not re-implement the
+architecture.  What this declaration buys today is the startup contract - a plan built from
+this checkpoint, a version gate that refuses a mismatched stack, and the seams that prove the
+vendor path was the one that ran.
+"""
+
+from __future__ import annotations
+
+from ..contracts.capabilities import Capability
+from ..contracts.manifest import AttentionSpec, LinearSpec, ModelManifest, MoESpec
+
+LAYER_TYPES = tuple(
+    "full_attention" if index % 4 == 3 else "linear_attention" for index in range(40)
+)
+
+QWEN4 = ModelManifest(
+    name="Qwen4-35B-A3B",
+    manifest_id="qwen4",
+    arch="Qwen4MoeForConditionalGeneration",
+    model_type="qwen4_moe",
+    num_layers=40,
+    layer_types=LAYER_TYPES,
+    attention=AttentionSpec(
+        kind="full",
+        num_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        output_gate=True,
+        rope="mrope_interleaved",
+        partial_rotary_factor=0.25,
+    ),
+    linear=LinearSpec(
+        kind="gdn",
+        num_k_heads=16,
+        num_v_heads=32,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel_dim=4,
+        state_dtype="float32",
+    ),
+    moe=MoESpec(
+        num_experts=256,
+        top_k=8,
+        intermediate_size=512,
+        shared_experts=1,
+        shared_intermediate_size=512,
+    ),
+    quantization="none",
+    kv={
+        "hybrid": True,
+        "full_attention_layers": 10,
+        "linear_attention_layers": 30,
+        "engine_block_size": 2048,
+        "note": "vllm-ascend owns the pool; the page size is recorded so a mismatch is visible "
+        "before it becomes a slow path",
+    },
+    required_capabilities=tuple(
+        cap.value
+        for cap in (
+            Capability.ATTENTION_FULL,
+            Capability.ATTENTION_LINEAR,
+            Capability.MOE_ROUTED,
+            Capability.NORM_RMS,
+            Capability.ROTARY,
+            Capability.SAMPLING_TOPK,
+            Capability.STATE_LINEAR,
+            Capability.QUANT_VERIFY,
+        )
+    ),
+    benchmark={
+        # Recorded through /v1/completions with the vendor path only (2026-12-07,
+        # temperature=0).  The checkpoint ships no chat template, so the chat endpoint cannot
+        # be used; the frozen sample is the completion form for that reason.
+        "api": "completion",
+        "prompt": "The capital of France is",
+        "max_tokens": 16,
+        "temperature": 0.0,
+        "top_logprobs": 5,
+        "first_token": " Paris",
+        "top5": [
+            [" Paris", -1.161765],
+            [" known", -2.411765],
+            [" ______", -2.724265],
+            [" __", -2.724265],
+            [" ___", -3.161765],
+        ],
+        "recorded_at": "2026-12-07T14:55:00+08:00",
+        "recorded_on": "Ascend950PR, CANN 9.3.0.P253, vllm-ascend 0.34.0rc1",
+    },
+    support={
+        "text": "partial",
+        "vision": "not_verified",
+        "mtp": "not_verified",
+        "quant": ["bf16"],
+        "max_context_verified": 32768,
+        "notes": "declaration added for the vLLM 0.34 bring-up; C1/C2 numbers are recorded in "
+        ".work/qwen4/design/vllm034_task1.md",
+    },
+    source="/home/models/Qwen4-35B-A3B/config.json; docs/notes/op-coverage-qwen36.md",
+)
+
+QWEN4.validate()
+
+__all__ = ["QWEN4", "LAYER_TYPES"]

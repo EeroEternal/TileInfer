@@ -75,15 +75,25 @@ _ASCEND_NON_GATED_MARKER = "__tileinfer_ascend_non_gated_experts__"
 def install_ascend_non_gated_experts() -> bool:
     """Route non-gated experts through the torch implementation on the Ascend platform."""
     try:
-        from vllm_ascend.ops.fused_moe.fused_moe import AscendUnquantizedFusedMoEMethod
-        from vllm_ascend.ops.fused_moe.experts_selector import select_experts
-        from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
-        from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
-            UnquantizedFusedMoEMethod,
-        )
+        from tileinfer.bridge import compat
+
+        AscendUnquantizedFusedMoEMethod = compat.require("AscendUnquantizedFusedMoEMethod")
+        FusedExpertsResult = compat.require("FusedExpertsResult")
+        UnquantizedFusedMoEMethod = compat.require("UnquantizedFusedMoEMethod")
+        select_experts = compat.resolve("select_experts")
         from tileinfer.providers.capability.moe import fused_experts
     except Exception as exc:  # noqa: BLE001 - CPU / non-Ascend environments are fine
         logger.debug("TileInfer OOT MoE: Ascend non-gated hook not installed (%r)", exc)
+        return False
+    if select_experts is None:
+        # vllm-ascend 0.34 folded the free selector function into the router class
+        # (``routed_experts._select_experts``).  The non-gated hook would have to re-derive
+        # routing semantics to stay equivalent, so it declines rather than guessing.
+        logger.info(
+            "TileInfer OOT MoE: select_experts is not exported by this vllm-ascend "
+            "(%s); non-gated expert hook not installed",
+            compat.where("select_experts"),
+        )
         return False
 
     if getattr(AscendUnquantizedFusedMoEMethod.apply, _ASCEND_NON_GATED_MARKER, False):

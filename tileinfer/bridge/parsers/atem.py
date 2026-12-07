@@ -28,8 +28,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Optional, Tuple
 
-from vllm.entrypoints.openai.engine.protocol import DeltaMessage
 from vllm.reasoning import ReasoningParser
+
+from ..compat import require as _require_upstream
+
+#: Moved in vLLM 0.34: ``vllm.entrypoints.openai.engine.protocol`` no longer exists and the
+#: streaming delta lives in ``vllm.entrypoints.generate.base.protocol``.
+DeltaMessage = _require_upstream("DeltaMessage")
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest

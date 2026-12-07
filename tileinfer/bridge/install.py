@@ -303,11 +303,11 @@ def uninstall() -> None:
     """Best-effort: clear our hooks so the vendor path is restored in tests."""
     global _INSTALLED
     try:
-        from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
+        from . import compat
 
-        for attr in ("_tileinfer_graph_hooked",):
-            if hasattr(CudagraphDispatcher, attr):
-                delattr(CudagraphDispatcher, attr)
+        target, _api = compat.cudagraph_dispatch()
+        if target is not None and hasattr(target, "_tileinfer_graph_hooked"):
+            delattr(target, "_tileinfer_graph_hooked")
     except Exception:
         pass
     try:

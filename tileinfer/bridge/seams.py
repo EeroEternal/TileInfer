@@ -77,10 +77,9 @@ def _maybe_hook_npu_step() -> None:
     by the first scheduler step the module is already in ``sys.modules``, so the
     class can be wrapped without importing it eagerly.
     """
-    for mod_name in (
-        "vllm_ascend.worker.model_runner_v1",
-        "vllm_ascend.worker.v2.model_runner",
-    ):
+    from .compat import NPU_RUNNER_MODULES
+
+    for mod_name in NPU_RUNNER_MODULES:
         mod = sys.modules.get(mod_name)
         cls = getattr(mod, "NPUModelRunner", None) if mod is not None else None
         if cls is None or getattr(cls, "_tileinfer_host_step_hooked", False):
@@ -116,16 +115,8 @@ def _count_phase_step(scheduler_output: Any) -> None:
         pass
 
 
-def install_graph_hook() -> SeamResult:
-    """Count captures and steady-state decode fallbacks without changing dispatch."""
-    try:
-        from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
-    except Exception as exc:  # pragma: no cover - vLLM always present when called
-        return SeamResult("graph_hook", False, f"vllm dispatcher unavailable: {exc}")
-
-    if getattr(CudagraphDispatcher, "_tileinfer_graph_hooked", False):
-        return SeamResult("graph_hook", True, "already installed")
-
+def _hook_dispatcher(CudagraphDispatcher: Any) -> None:
+    """≤0.2x: ``CudagraphDispatcher.dispatch`` returns ``(mode, descriptor)``."""
     original_init = CudagraphDispatcher.initialize_cudagraph_keys
     original_dispatch = CudagraphDispatcher.dispatch
 
@@ -166,9 +157,94 @@ def install_graph_hook() -> SeamResult:
     CudagraphDispatcher.initialize_cudagraph_keys = initialize_cudagraph_keys
     CudagraphDispatcher.dispatch = dispatch
 
-    try:
-        from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
+def _hook_manager(CudaGraphManager: Any) -> None:
+    """0.34+: ``CudaGraphManager.dispatch`` returns one ``BatchExecutionDescriptor``.
+
+    The descriptor carries ``cg_mode``; a batch that takes a graph and one that falls back to
+    eager are told apart by that field alone, so the counters keep the same meaning as the
+    dispatcher era.  ``capture`` is the manager's own capture entry point (the runner's
+    ``capture_model`` calls it), so counting there does not depend on which runner class the
+    vendor platform installed.
+    """
+    original_dispatch = CudaGraphManager.dispatch
+    original_capture = CudaGraphManager.capture
+
+    def dispatch(
+        self: Any,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: Any = None,
+        num_active_loras: int = 0,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        desc = original_dispatch(
+            self, num_reqs, num_tokens, uniform_token_count, num_active_loras, *args, **kwargs
+        )
+        try:
+            uniform_decode = uniform_token_count is not None
+            mode = getattr(desc, "cg_mode", None)
+            mode_name = getattr(mode, "name", str(mode))
+            metrics.record_dispatch(bool(uniform_decode), mode_name, True)
+            if mode_name == "NONE":
+                inference.record_graph(fallback=bool(uniform_decode))
+            else:
+                inference.record_graph(hit=True)
+        except Exception:
+            metrics.COUNTERS.errors += 1
+        return desc
+
+    def capture(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original_capture(self, *args, **kwargs)
+        try:
+            graphs = len(getattr(self, "graphs", None) or {})
+            tokens = []
+            try:
+                tokens = list(self.captured_token_counts())
+            except Exception:
+                pass
+            mode_name = getattr(getattr(self, "cudagraph_mode", None), "name", "")
+            metrics.record_capture({"token_keys": len(tokens), "graphs": graphs}, mode_name)
+            metrics.record_capture_done(graphs)
+        except Exception:
+            metrics.COUNTERS.errors += 1
+        return result
+
+    CudaGraphManager.dispatch = dispatch
+    CudaGraphManager.capture = capture
+
+
+def install_graph_hook() -> SeamResult:
+    """Count captures and steady-state decode fallbacks without changing dispatch.
+
+    The decision object moved between releases (see :mod:`tileinfer.bridge.compat`): 0.23 has
+    ``CudagraphDispatcher``, 0.34 has ``CudaGraphManager``.  Both are wrapped here with the
+    same observable meaning — a counter, never a change of what runs.
+    """
+    from . import compat
+
+    target, api = compat.cudagraph_dispatch()
+    if target is None:
+        return SeamResult(
+            "graph_hook",
+            False,
+            f"no cudagraph dispatch object on this stack: {compat.where('CudagraphDispatcher')}",
+        )
+
+    if getattr(target, "_tileinfer_graph_hooked", False):
+        return SeamResult("graph_hook", True, f"already installed ({api})")
+
+    try:
+        if api == "dispatcher":
+            _hook_dispatcher(target)
+        else:
+            _hook_manager(target)
+    except Exception as exc:
+        return SeamResult("graph_hook", False, f"{api} wrapper unavailable: {exc}")
+
+    try:
+        GPUModelRunner = compat.require("GPUModelRunner")
         if not getattr(GPUModelRunner, "_tileinfer_step_hooked", False):
             original_execute = GPUModelRunner.execute_model
 
@@ -189,9 +265,15 @@ def install_graph_hook() -> SeamResult:
             def capture_model(self: Any, *args: Any, **kwargs: Any) -> Any:
                 result = original_capture(self, *args, **kwargs)
                 graphs = 0
+                manager = getattr(self, "cudagraph_manager", None) or getattr(
+                    self, "cudagraph_dispatcher", None
+                )
                 try:
-                    descs = self.cudagraph_dispatcher.get_capture_descs()
-                    graphs = sum(len(group) for _, group in descs)
+                    if manager is not None and hasattr(manager, "get_capture_descs"):
+                        descs = manager.get_capture_descs()
+                        graphs = sum(len(group) for _, group in descs)
+                    elif manager is not None:
+                        graphs = len(getattr(manager, "graphs", None) or {})
                 except Exception:
                     metrics.COUNTERS.errors += 1
                 metrics.record_capture_done(graphs)
@@ -203,7 +285,8 @@ def install_graph_hook() -> SeamResult:
         return SeamResult("graph_hook", False, f"capture wrapper unavailable: {exc}")
 
 
-    CudagraphDispatcher._tileinfer_graph_hooked = True
+    target._tileinfer_graph_hooked = True
+    used = compat.where("CudagraphDispatcher" if api == "dispatcher" else "CudaGraphManager")
 
     # Eager mode bypasses CudagraphDispatcher.dispatch; the scheduler is the other
     # place that sees exactly one object per engine step, and it does not depend on the
@@ -224,7 +307,7 @@ def install_graph_hook() -> SeamResult:
     except Exception:
         pass
 
-    return SeamResult("graph_hook", True, "dispatch + capture counters installed")
+    return SeamResult("graph_hook", True, f"{api} counters installed via {used}")
 
 
 def install_attention_selector(plan: Any) -> SeamResult:

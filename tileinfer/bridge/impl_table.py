@@ -127,7 +127,10 @@ def _install_mamba_state_zeroing(report: ImplReport) -> None:
     """
     try:
         import torch
-        from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
+
+        from tileinfer.bridge import compat
+
+        NPUModelRunner = compat.require("NPUModelRunner")
     except Exception as exc:  # noqa: BLE001 - optional bridge hook
         report.skipped.append(f"mamba2:state_zeroing unavailable: {exc}")
         return
@@ -177,9 +180,10 @@ def _install_mamba2_ascend_spec_metadata(report: ImplReport) -> None:
         )
     except Exception:
         return
-    try:
-        import vllm_ascend.worker.model_runner_v1 as _runner
-    except Exception:
+    from tileinfer.bridge import compat
+
+    _runner = compat.npu_runner_module()
+    if _runner is None:
         return
     try:
         current = _runner.GDNAttentionMetadataBuilder

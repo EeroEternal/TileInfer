@@ -73,9 +73,10 @@ def register_nemotron_h_alias() -> Dict[str, Any]:
     }
     try:
         from transformers import AutoConfig
-        from vllm.transformers_utils.configs.nemotron_h import (
-            NemotronHConfig as VendorNemotronHConfig,
-        )
+
+        from tileinfer.bridge.compat import require as _require_upstream
+
+        VendorNemotronHConfig = _require_upstream("NemotronHConfig")
     except Exception as exc:  # noqa: BLE001 - CPU/non-Nemotron environments are fine
         info["detail"] = f"not registered: imports unavailable ({exc!r})"
         return info
