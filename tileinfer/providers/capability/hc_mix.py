@@ -102,13 +102,18 @@ def _env_down_tiling() -> int:
         return 1
 
 
-#: P0c default.  **On** since the service A/B in ``raw/p0d_serve_ab.json``: three interleaved
-#: rounds of 4K prefill measured TTFT 216.33/217.65/218.xx -> 212.86/212.02/214.xx ms
-#: (-3.6 .. -4.6 ms, -1.6 .. -2.1%) while TPOT stayed flat (-0.004 ms, as expected for a kernel
-#: that only runs above 1536 tokens), with teacher-forced token ids identical and the op bitwise
-#: equal in every group of ``raw/p0c_selftest.json``.  ``TILEINFER_DISABLE_QWEN4_HC_UP_RESIDENT``
-#: (any truthy value) still returns the pristine ``_hc_up_dot_kernel``, and ``=0`` is *not* a
-#: way back on -- the escape is the disable var, exactly like ``_ENV_DOWN_TILING``.
+#: P0c default.  **On** since the independent service A/B (``raw/p0d_serve_ab.json``,
+#: ``raw/p0d_verify.json``): three interleaved cold starts at 4K gave *paired* TTFT deltas of
+#: -3.47 / -5.63 / **+4.28** ms -- the third pair was hit by a neighbouring tenant (both TTFT and
+#: TPOT rose in that arm), so the mean is -1.61 +/- 5.21 ms and the paired TTFT is too noisy to
+#: quote as a win.  The attribution that is not noisy is the profiler: the same 4K prefill shows
+#: ``_hc_up_dot_kernel`` 241.88 us/call replaced by ``_hc_up_dot_resident_kernel`` 219.28 us/call
+#: over 162 calls = **-22.6 us/call, kernel sum -3.74 ms**, and TPOT moved -0.009 ms (the
+#: negative control this kernel needs: it only runs above 1536 tokens).  Teacher-forced token ids
+#: are identical across arms and the op is bitwise equal in every group of
+#: ``raw/p0c_selftest.json``.  ``TILEINFER_DISABLE_QWEN4_HC_UP_RESIDENT`` (any truthy value) still
+#: returns the pristine ``_hc_up_dot_kernel``, and ``TILEINFER_QWEN4_HC_UP_RESIDENT=0`` is the
+#: other way off; both are frozen at import like ``_ENV_DOWN_TILING``.
 _UP_RESIDENT_OPT_IN = "TILEINFER_QWEN4_HC_UP_RESIDENT"
 _UP_RESIDENT_ON_BY_DEFAULT = True
 #: P0c band: the resident kernel only runs at/above this token count.  Measured, not guessed

@@ -60,12 +60,15 @@ from ..providers.capability import moe_init
 
 _ENV = "TILEINFER_QWEN4_MOE_INIT_MODE"
 _DISABLE_ENV = "TILEINFER_DISABLE_QWEN4_MOE_INIT"
-#: ``auto`` since P4i's service A/B (``raw/p0d_serve_moe.json``: ``MODE=auto`` on top of the HC
-#: up kernel measured 9.997 -> 9.774 ms TPOT on the same harness that produced the H1/C3 numbers,
-#: against a kernel that is 9.54 -> 1.76 us at T=1 and bitwise equal in all eight groups).  The
-#: install-time probe still runs first and leaves the vendor path completely unwired if it ever
-#: stops matching, so the risk carried by this default is "no gain", not "wrong numbers".
-#: ``vendor`` and ``TILEINFER_DISABLE_QWEN4_MOE_INIT=1`` both still return the pristine path.
+#: ``auto`` since the independent service A/B (``raw/p0d_serve_moe.json``,
+#: ``raw/p0d_verify.json``): ``MODE=auto`` on top of the HC up kernel measured TPOT
+#: 10.023 -> 9.784 ms (**-0.239 ms, -2.38%**, two rounds each, arm spread 0.51% / 0.20%), and the
+#: profiler shows the exchange itself -- ``aclnnMoeInitRoutingV3`` 10.70 us over 640 decode calls
+#: replaced by ``_decode_init`` 2.56 us over 560, with the prefill segment still on the vendor
+#: (119.7 us, identical in both arms).  The install-time probe still runs first and leaves the
+#: vendor path completely unwired if it ever stops matching, so the risk carried by this default
+#: is "no gain", not "wrong numbers".  ``vendor`` and ``TILEINFER_DISABLE_QWEN4_MOE_INIT=1`` both
+#: still return the pristine path.
 _DEFAULT_MODE = "auto"
 
 _TARGET_MODULE = "vllm_ascend.ops.fused_moe.token_dispatcher"
