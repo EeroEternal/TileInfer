@@ -118,7 +118,7 @@
 "厂商原生"不是本层的来源——它是决策层可以直接选的条目（`providers/vendor.py`），
 进计划表，不进 `providers/`。
 
-**10 类能力契约（`contracts/capabilities.py`，顺序即计划文件的稳定序）**
+**13 类能力契约（`contracts/capabilities.py`，顺序即计划文件的稳定序）**
 
 | # | capability | 覆盖什么 | 厂商基线 | 自研 provider |
 |---|---|---|---|---|
@@ -132,13 +132,19 @@
 | 8 | `state.linear` | 线性状态读写 | ✔ | `tileinfer.mamba2_state`（候选） |
 | 9 | `quant.verify` | 量化声明核验 | ✔ | — |
 | 10 | `mix.hc` | Qwen4 超连接入口 mix（`TextGatedResidual`，一个融合算子） | ✔ `torch.ops.cann_ops_transformer.text_gated_residual` | `tileinfer.qwen4_hc_mix`（候选，性能替换） |
+| 11 | `moe.down` | MoE 下投影 GMM（decode 8 槽） | ✔ `torch_npu.npu_grouped_matmul` | `tileinfer.qwen4_moe_down`（P3，默认关） |
+| 12 | `moe.init` | MoE 路由 permute（`MoeInitRoutingV3`，decode） | ✔ `torch_npu.npu_moe_init_routing_v2` | `tileinfer.qwen4_moe_init`（P4i，默认 `vendor`） |
+| 13 | `moe.finalize` | MoE 路由反 permute + top-k 加权和（`MoeFinalizeRoutingV2`，decode） | ✔ `torch_npu.npu_moe_token_unpermute` | `tileinfer.qwen4_moe_finalize`（P4f，默认 `vendor`） |
 
-`mix.hc` 是第 10 条：它既不是 `norm.rms`（那是分组 RMSNorm 本身）也不属于 `moe.routed`，
+`mix.hc` 是第 10 条，`moe.down` / `moe.init` / `moe.finalize` 是第 11、12、13 条：它既不是 `norm.rms`（那是分组 RMSNorm 本身）也不属于 `moe.routed`，
 挂在别的能力上会让同一 capability 出现两条选择（`Plan.validate` 直接拒），并让
 `--policy vendor_first` 顺带把那个算子一起关掉。它同时有厂商基线与自研 provider，
-按 `acceptance.md` §5 不构成"抽象税"。
+按 `acceptance.md` §5 不构成"抽象税"。`moe.down` / `moe.init` / `moe.finalize` 分开而不是并进
+`moe.routed` 还有一个额外理由：`init` 与 `finalize` 之间隔着 grouped GEMM，可以独立安装、
+独立回退、独立度量（P4 的结论是 decode 的 `init` 先做、`finalize` 下一轮；两者的位级风险也
+完全不同：`init` 是纯置换，`finalize` 依赖厂商 fp32 加法序）。
 
-**能力不是算子。** 10 个 capability 是**契约粒度**，一个能力可以覆盖一组算子：`attention.linear`
+**能力不是算子。** 13 个 capability 是**契约粒度**，一个能力可以覆盖一组算子：`attention.linear`
 覆盖 GDN 的 chunk / recurrent 两条路径，底层涉及 conv / gating / kkt / wu / solve_tril /
 delta_h 一组算子（状态读写归 `state.linear`）。能力→算子的绑定分两段：`ProviderSpec.impl`
 给出实现位置（类路径或模块），`covers` 给出覆盖范围；真正写进引擎的落点由接入点决定——

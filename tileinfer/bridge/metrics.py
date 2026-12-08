@@ -67,6 +67,8 @@ class Counters:
             "hc_mix": _HC_MIX_PROVIDER() if _HC_MIX_PROVIDER is not None else {},
             "gbsa": _GBSA_PROVIDER() if _GBSA_PROVIDER is not None else {},
             "moe_down": _MOE_DOWN_PROVIDER() if _MOE_DOWN_PROVIDER is not None else {},
+            "moe_init": _MOE_INIT_PROVIDER() if _MOE_INIT_PROVIDER is not None else {},
+            "moe_finalize": _MOE_FINALIZE_PROVIDER() if _MOE_FINALIZE_PROVIDER is not None else {},
         }
 
 
@@ -78,6 +80,10 @@ _HC_MIX_PROVIDER = None
 _GBSA_PROVIDER = None
 #: Optional provider for the ``moe_down`` block (P3: decode-band down GMM replacement).
 _MOE_DOWN_PROVIDER = None
+#: Optional provider for the ``moe_init`` block (P4i: decode-band ``MoeInitRoutingV3``).
+_MOE_INIT_PROVIDER = None
+#: Optional provider for the ``moe_finalize`` block (P4f: decode-band ``MoeFinalizeRoutingV2``).
+_MOE_FINALIZE_PROVIDER = None
 _LOCK = threading.Lock()
 _PATH: Optional[str] = None
 _DUMP_EVERY = 500
@@ -166,6 +172,18 @@ def record_moe_down(provider) -> None:
     """Publish the P3 view (down-GMM replacement counters) in every dump."""
     global _MOE_DOWN_PROVIDER
     _MOE_DOWN_PROVIDER = provider
+
+
+def record_moe_init(provider) -> None:
+    """Publish the P4i view (init-routing replacement counters) in every dump."""
+    global _MOE_INIT_PROVIDER
+    _MOE_INIT_PROVIDER = provider
+
+
+def record_moe_finalize(provider) -> None:
+    """Publish the P4f view (finalize/unpermute replacement counters) in every dump."""
+    global _MOE_FINALIZE_PROVIDER
+    _MOE_FINALIZE_PROVIDER = provider
 
 
 def record_attention_backend(backend: str) -> None:

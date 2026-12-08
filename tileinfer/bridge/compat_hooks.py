@@ -122,6 +122,50 @@ HOOKS: Dict[str, CompatHook] = {
             "everything outside it delegates to the vendor inside the op body"
         ),
     ),
+    "qwen4_moe_init": CompatHook(
+        name="qwen4_moe_init",
+        kind="monkeypatch",
+        target="vllm_ascend.ops.fused_moe.token_dispatcher:"
+               "TokenDispatcherWithAllGather.token_dispatch",
+        installer="tileinfer.bridge.qwen4_moe_init:install",
+        disable_env="TILEINFER_DISABLE_QWEN4_MOE_INIT",
+        delete_when=(
+            "the vendor MoeInitRoutingV3 drops its fixed prologue at 8 slots"
+        ),
+        evidence=(
+            ".work/qwen4/design/raw/p4i_selftest.json (bitwise 8/8, -81.5% at T=1); "
+            "design: .work/qwen4/design/P4_ROUTING_DESIGN.md"
+        ),
+        notes=(
+            "swaps only the callee name of the init-routing call (arguments byte-identical) for "
+            "a non-mutating torch.library custom op; default mode is vendor (nothing patched) "
+            "and TILEINFER_QWEN4_MOE_INIT_MODE=auto|ours arms it.  An install-time bitwise "
+            "probe against the vendor runs before the substitution, so a mismatch leaves the "
+            "vendor path completely unwired"
+        ),
+    ),
+    "qwen4_moe_finalize": CompatHook(
+        name="qwen4_moe_finalize",
+        kind="monkeypatch",
+        target="vllm_ascend.ops.fused_moe.token_dispatcher:"
+               "TokenDispatcherWithAllGather.token_combine",
+        installer="tileinfer.bridge.qwen4_moe_finalize:install",
+        disable_env="TILEINFER_DISABLE_QWEN4_MOE_FINALIZE",
+        delete_when=(
+            "the vendor MoeFinalizeRoutingV2 drops its fixed prologue at 8 slots"
+        ),
+        evidence=(
+            ".work/qwen4/design/raw/p4f_selftest.json (bitwise, -45% at T=1 in the same "
+            "harness); design: .work/qwen4/design/P4_ROUTING_DESIGN.md"
+        ),
+        notes=(
+            "swaps only the callee name of the unpermute call (arguments byte-identical) for a "
+            "non-mutating torch.library custom op; token-order gather, so one writer per output "
+            "row and no atomics (triton-ascend has none).  fp32 accumulation must stay ascending "
+            "k=0..7 - the install-time bitwise probe against the vendor runs before the "
+            "substitution and refuses to patch on any mismatch.  Default mode is vendor"
+        ),
+    ),
     "qwen4_gbsa_compress": CompatHook(
         name="qwen4_gbsa_compress",
         kind="monkeypatch",
@@ -265,6 +309,8 @@ def install_compat_hook(name: str) -> InstallResult:
 #: with a reason that the self-report prints).
 BRINGUP_HOOKS: tuple[str, ...] = (
     "qwen4_moe_down",
+    "qwen4_moe_init",
+    "qwen4_moe_finalize",
     "qwen4_gbsa_compress",
     "qwen4_gbsa_store",
 )

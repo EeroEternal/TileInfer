@@ -26,6 +26,8 @@ def test_every_env_gated_feature_is_in_the_bringup_pass() -> None:
     """A hook that no plan selects is dead unless the pass calls it: keep the list explicit."""
     assert set(compat_hooks.BRINGUP_HOOKS) == {
         "qwen4_moe_down",
+        "qwen4_moe_init",
+        "qwen4_moe_finalize",
         "qwen4_gbsa_compress",
         "qwen4_gbsa_store",
     }

@@ -1,4 +1,4 @@
-"""The ten top-level capability contracts, plus the Mamba2 sub-contract.
+"""The capability contracts, plus the Mamba2 sub-contract.
 
 The ``Capability`` values stay closed (the decision layer and its tests depend on that); the
 tenth, ``mix.hc``, is Qwen4's fused Hyper-Connection entry mix and carries both a vendor and a
@@ -46,6 +46,21 @@ class Capability(str, Enum):
     #: ``--policy vendor_first`` switch the whole routed-MoE path off with it, and would give
     #: ``moe.routed`` two competing providers.
     MOE_DOWN = "moe.down"
+    #: Qwen4's ``MoeInitRoutingV3`` at decode (P4i): the routed-token permutation that produces
+    #: ``sorted_hidden_states`` / ``expanded_row_idx`` / ``expert_tokens_count``.  A separate
+    #: capability for the same two reasons as ``MOE_DOWN`` -- hanging it off ``moe.routed`` would
+    #: make ``--policy vendor_first`` switch the whole routed-MoE path off with it, and would give
+    #: ``moe.routed`` a second competing provider -- and one more: ``init`` and the *finalize*
+    #: half (next round) are independent (the grouped GEMM sits between them), so they must be
+    #: installable and retirable one at a time.
+    MOE_INIT = "moe.init"
+    #: Qwen4's ``MoeFinalizeRoutingV2`` at decode (P4f): the gather-and-combine half that turns
+    #: ``(T*K, H)`` expert rows back into ``(T, H)``.  A separate capability for the same reasons
+    #: as ``MOE_INIT``, plus the one that matters most here: the grouped GEMM sits between the two
+    #: halves, so ``init`` and ``finalize`` must be installable, measurable and retirable one at a
+    #: time (``moe.init``'s bitwise claim does not say anything about the vendor's fp32 addition
+    #: order in ``finalize``, which is the entire risk of this one).
+    MOE_FINALIZE = "moe.finalize"
 
 
 #: Stable iteration order; used by the plan writer so two runs produce identical files.
@@ -61,6 +76,8 @@ CAPABILITIES: Tuple[Capability, ...] = (
     Capability.QUANT_VERIFY,
     Capability.HC_MIX,
     Capability.MOE_DOWN,
+    Capability.MOE_INIT,
+    Capability.MOE_FINALIZE,
 )
 
 #: Closed vocabulary for ``ProviderSpec.parallel``.  ``single`` means every parallel axis is
