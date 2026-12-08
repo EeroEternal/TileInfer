@@ -208,15 +208,26 @@ def test_patched_source_refuses_to_patch_twice() -> None:
 
 
 # --------------------------------------------------------------------------- install gate
-def test_install_is_off_by_default(monkeypatch) -> None:
+def test_install_fails_closed_when_the_provider_is_unavailable(monkeypatch) -> None:
+    """Default mode is ``auto``; an unavailable provider must leave the vendor call untouched."""
     monkeypatch.delenv("TILEINFER_QWEN4_MOE_FINALIZE_MODE", raising=False)
     monkeypatch.delenv("TILEINFER_DISABLE_QWEN4_MOE_FINALIZE", raising=False)
+    monkeypatch.setattr(mf, "available", lambda: (False, "forced unavailable (test)"))
+    report = qmf.install()
+    assert report["mode"] == "auto"
+    assert report["installed"] is False
+    assert "forced unavailable" in report["reason"]
+    assert mf.metrics()["ours_calls"] == 0
+    assert qmf._ORIG is None
+
+
+def test_disable_still_reports_vendor(monkeypatch) -> None:
+    """``TILEINFER_DISABLE_QWEN4_MOE_FINALIZE=1`` wins over the new default."""
+    monkeypatch.delenv("TILEINFER_QWEN4_MOE_FINALIZE_MODE", raising=False)
+    monkeypatch.setenv("TILEINFER_DISABLE_QWEN4_MOE_FINALIZE", "1")
     report = qmf.install()
     assert report["installed"] is False
-    assert "disabled" in report["reason"]
     assert report["mode"] == "vendor"
-    assert mf.metrics()["enabled"] is False
-    assert mf.metrics()["ours_calls"] == 0
     assert qmf._ORIG is None
 
 
@@ -225,9 +236,9 @@ def test_mode_and_disable_are_read_once(monkeypatch) -> None:
     assert qmf.configure_from_env()["mode"] == "auto"
     monkeypatch.setenv("TILEINFER_QWEN4_MOE_FINALIZE_MODE", "ours")
     assert qmf.configure_from_env()["mode"] == "ours"
-    # an unknown value is the shipped default, never "yes"
+    # an unknown value is the shipped default, never "yes" (the default is "auto" since P4fv)
     monkeypatch.setenv("TILEINFER_QWEN4_MOE_FINALIZE_MODE", "1")
-    assert qmf.configure_from_env()["mode"] == "vendor"
+    assert qmf.configure_from_env()["mode"] == "auto"
     # the kill switch wins over any mode
     monkeypatch.setenv("TILEINFER_QWEN4_MOE_FINALIZE_MODE", "ours")
     monkeypatch.setenv("TILEINFER_DISABLE_QWEN4_MOE_FINALIZE", "1")
@@ -495,9 +506,9 @@ def test_bridge_metrics_include_the_install_report(monkeypatch) -> None:
     monkeypatch.delenv("TILEINFER_QWEN4_MOE_FINALIZE_MODE", raising=False)
     qmf.install()
     m = qmf.metrics()
-    assert "install" in m and m["install"]["installed"] is False
+    assert "install" in m and "installed" in m["install"]
     assert m["band"]["band_t"] == mf.BAND_T
-    assert m["mode"] == "vendor"
+    assert m["mode"] == "auto"
 
 
 def test_the_disabled_provider_never_touches_the_vendor_module(monkeypatch) -> None:

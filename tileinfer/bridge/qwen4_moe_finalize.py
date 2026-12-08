@@ -66,7 +66,17 @@ from ..providers.capability import moe_finalize
 
 _ENV = "TILEINFER_QWEN4_MOE_FINALIZE_MODE"
 _DISABLE_ENV = "TILEINFER_DISABLE_QWEN4_MOE_FINALIZE"
-_DEFAULT_MODE = "vendor"
+#: ``auto`` since the independent service check (``raw/p4fv_serve_ab.json``, ``P4FV_VERIFY.md``):
+#: the profiler shows the vendor finalize going from **600 calls per rank to 0** in the decode
+#: window while ``_decode_finalize`` takes over at **2.36 us against the vendor's 3.30 us**
+#: (=-0.935 us x 40 layers = **-37.4 us/step, -0.037 ms, -0.4% TPOT**), with teacher-forced token
+#: ids identical across arms and the disable path re-verified on the device.
+#: The app-level TPOT delta is *below the noise floor*: a neighbouring tenant's service held the
+#: box for this whole window and swung TTFT 218 -> 247 ms -- a kernel that only runs in decode
+#: cannot move TTFT, which is how the noise separates from the effect.  So this default rests on
+#: kernel attribution rather than on an end-to-end A/B; the install-time probe still refuses to
+#: patch on any bitwise mismatch, so the risk carried here is "no gain", not "wrong numbers".
+_DEFAULT_MODE = "auto"
 
 _TARGET_MODULE = "vllm_ascend.ops.fused_moe.token_dispatcher"
 _TARGET_CLASS = "TokenDispatcherWithAllGather"
