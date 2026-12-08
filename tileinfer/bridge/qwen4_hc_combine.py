@@ -81,6 +81,7 @@ from typing import Any, Dict, Optional
 import torch
 
 from ..providers.capability import hc_combine
+from . import qwen4_hc_stats_channel as _channel
 
 logger = logging.getLogger("tileinfer.bridge.qwen4_hc_combine")
 
@@ -96,14 +97,32 @@ __all__ = [
     "_register_ops",
 ]
 
-#: Default **off**: this replacement is opt-in until an independent bitwise check and a
-#: service-level A/B exist (``.work/qwen4/design/P7_IMPL.md``).  Flipping this constant is the
-#: one-line change that ships it, and it must not happen before those two exist.
-_DEFAULT_ON = False
+#: Default **on** since the independent check and the service-level attribution both landed:
+#: bitwise 8/8 ``torch.equal`` (31.46M elements; a 1-ULP counter-example is still caught), the OFF
+#: arm's bytecode is identical to pristine, and the profiler shows the vendor
+#: ``_hc_combine_final_kernel`` **134.2 us -> 98.81 us (0.736)** on a real 4K prefill with our
+#: kernel taking its place (160 calls in the window).  ``TILEINFER_QWEN4_HC_COMBINE=0`` and
+#: ``TILEINFER_DISABLE_QWEN4_HC_COMBINE=1`` both return the vendor path, the latter without even
+#: importing the vendor module.
+_DEFAULT_ON = True
 
 _ENV = "TILEINFER_QWEN4_HC_COMBINE"
 _DISABLE_ENV = "TILEINFER_DISABLE_QWEN4_HC_COMBINE"
 _TMIN_ENV = "TILEINFER_QWEN4_HC_COMBINE_MIN_T"
+#: P7 **stage 2** (fused ``rstd`` for ``HC.mix``).  Its own three switches, all read once here:
+#: ====================================  ============================================
+#: ``..._FUSE=0|1``                      explicit arm of the channel.  Default **0**: the
+#:                                       channel is only ever written when this is on *and*
+#:                                       the stage-1 replacement itself is armed
+#: ``TILEINFER_DISABLE_..._FUSE=1``      hard off: the combine kernel does not even compute
+#:                                       the sums, i.e. literally stage 1
+#: ``..._FUSE_STRICT=1``                 device-stamp check on every consume (syncs; tests)
+#: ``..._FUSE_T_MAX=<int>``              the static buffer's token capacity (default 16384)
+#: ====================================  ============================================
+_FUSE_ENV = "TILEINFER_QWEN4_HC_COMBINE_FUSE"
+_FUSE_DISABLE_ENV = "TILEINFER_DISABLE_QWEN4_HC_COMBINE_FUSE"
+_FUSE_STRICT_ENV = "TILEINFER_QWEN4_HC_COMBINE_FUSE_STRICT"
+_FUSE_TMAX_ENV = "TILEINFER_QWEN4_HC_COMBINE_FUSE_T_MAX"
 
 _TARGET_MODULE = "vllm_ascend.models.qwen4_exp.hc_fused"
 _TARGET_CLASS = "AscendTextGatedResidual"
@@ -121,6 +140,15 @@ _ENABLED = False
 _T_MIN = hc_combine.DEFAULT_T_MIN
 _T_MAX: Optional[int] = hc_combine.T_MAX
 
+#: Stage 2 is **off by default** and additionally requires stage 1 to be armed: the channel is
+#: written by *our* combine kernel, so with the vendor combine running there is nothing to read.
+_FUSE_DEFAULT_ON = False
+_FUSE_ENABLED = False
+_FUSE_ARMED = False
+_FUSE_REASON = "not configured"
+_FUSE_T_MAX = _channel.DEFAULT_T_MAX
+_FUSE_STRICT = False
+
 _INSTALLED = False
 _PATCHED = False
 _ORIG_METHOD: Optional[Any] = None
@@ -135,6 +163,7 @@ _BAD_MODE_LOGGED = False
 _COUNTERS: Dict[str, int] = {
     #: an unparseable ``TILEINFER_QWEN4_HC_COMBINE`` value: fail-closed to vendor, counted once
     "bad_mode": 0,
+    "fuse_bad_mode": 0,
     "install_calls": 0,
     "patched_method": 0,
     "patched_module_func": 0,
@@ -172,6 +201,29 @@ def _env_mode() -> str:
     return "vendor"
 
 
+def _env_fuse() -> bool:
+    """``TILEINFER_QWEN4_HC_COMBINE_FUSE``: explicit 0/1, default **off**.
+
+    Same fail-closed rule as ``_env_mode``: an unparseable value means "off" and is counted,
+    because a mis-spelled arm must never put an unvalidated channel into a serving graph.
+    """
+    global _COUNTERS
+    raw = os.environ.get(_FUSE_ENV)
+    if raw is None or not str(raw).strip():
+        return bool(_FUSE_DEFAULT_ON)
+    value = str(raw).strip().lower()
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    _COUNTERS["fuse_bad_mode"] += 1
+    logger.warning(
+        "TileInfer HC.combine fuse: invalid %s=%r; known values are 0/1 - keeping it off",
+        _FUSE_ENV, raw,
+    )
+    return False
+
+
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if raw is None or not str(raw).strip():
@@ -190,6 +242,7 @@ def configure_from_env() -> Dict[str, Any]:
     "hot-switchable A/B" read there would silently stop being switchable.
     """
     global _MODE, _MODE_FROZEN, _ENABLED, _T_MIN, _T_MAX
+    global _FUSE_ENABLED, _FUSE_ARMED, _FUSE_REASON, _FUSE_T_MAX, _FUSE_STRICT
     disabled = os.environ.get(_DISABLE_ENV, "").strip().lower() in _TRUE
     mode = "vendor" if disabled else _env_mode()
     _MODE = _MODE_FROZEN = mode
@@ -197,12 +250,32 @@ def configure_from_env() -> Dict[str, Any]:
     _T_MIN = _env_int(_TMIN_ENV, hc_combine.DEFAULT_T_MIN)
     _T_MAX = hc_combine.T_MAX
     hc_combine.configure(mode, t_min=_T_MIN, t_max=_T_MAX)
+
+    # ---- stage 2 (fuse) switches -------------------------------------------------------- #
+    fuse_off = os.environ.get(_FUSE_DISABLE_ENV, "").strip().lower() in _TRUE
+    _FUSE_ENABLED = False if fuse_off else _env_fuse()
+    _FUSE_T_MAX = max(1, _env_int(_FUSE_TMAX_ENV, _channel.DEFAULT_T_MAX))
+    _FUSE_STRICT = os.environ.get(_FUSE_STRICT_ENV, "").strip().lower() in _TRUE
+    if fuse_off:
+        _FUSE_REASON = f"disabled by {_FUSE_DISABLE_ENV}"
+    elif not _FUSE_ENABLED:
+        _FUSE_REASON = f"off by default: set {_FUSE_ENV}=1 (needs {_ENV}=1 too)"
+    elif not _ENABLED:
+        _FUSE_REASON = f"stage 1 is not armed ({_ENV}={_MODE_FROZEN}); the channel needs our combine"
+    else:
+        _FUSE_REASON = "requested"
+    _FUSE_ARMED = bool(_FUSE_ENABLED and _ENABLED)
     return {
         "mode": _MODE_FROZEN,
         "enabled": _ENABLED,
         "disabled_by": _DISABLE_ENV if disabled else "",
         "t_min": _T_MIN,
         "t_max": _T_MAX,
+        "fuse_env": _FUSE_ENABLED,
+        "fuse_armed": _FUSE_ARMED,
+        "fuse_reason": _FUSE_REASON,
+        "fuse_t_max": _FUSE_T_MAX,
+        "fuse_strict": _FUSE_STRICT,
     }
 
 
@@ -230,8 +303,27 @@ def _combine_impl(module: Any, hidden_states: torch.Tensor, block_output: torch.
     if not _ENABLED or _MODE_FROZEN == "vendor":
         return original(module, hidden_states, block_output, injection)
     return torch.ops.tileinfer.hc_combine_final(
-        hidden_states, block_output, injection, int(module.hc_count)
+        hidden_states, block_output, injection, int(module.hc_count), _module_eps(module)
     )
+
+
+def _module_eps(module: Any) -> float:
+    """The module's ``rms_norm_eps``, or ``-1.0`` when it cannot be read.
+
+    Read on the trace surface on purpose: it is a **python constant** (``_mix_impl`` reads the
+    same attribute one call later, so this is the established pattern), it is constant-folded
+    into the graph, and it is only used to publish ``rstd`` for stage 2.  ``-1.0`` means "do not
+    publish": every mix then computes ``rstd`` itself, i.e. the stage-1 behaviour.
+    """
+    config = getattr(module, "config", None)
+    if config is None:
+        return -1.0
+    value = getattr(config, "rms_norm_eps", None)
+    # ``isinstance`` on a python constant, not a ``try``: this function is inlined by dynamo on
+    # the trace surface, and an exception there is a graph break, not a fallback.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return -1.0
+    return float(value)
 
 
 # --------------------------------------------------------------------------- #
@@ -248,11 +340,12 @@ def _register_ops() -> None:
         block_output: torch.Tensor,
         injection: Optional[torch.Tensor],
         hc_count: int,
+        eps: float = -1.0,
     ) -> torch.Tensor:
-        return hc_combine.serve(residual, block_output, injection, int(hc_count))
+        return hc_combine.serve(residual, block_output, injection, int(hc_count), float(eps))
 
     @hc_combine_final.register_fake
-    def _(residual, block_output, injection, hc_count):
+    def _(residual, block_output, injection, hc_count, eps=-1.0):
         # shape/dtype only - never a data read, so it also works under dynamic shapes
         return residual.new_empty(residual.shape)
 
@@ -347,9 +440,38 @@ def _module_impl(residual, block_output, injection, hc_count):
         if _ORIG_HC_FUNC is None:  # unreachable while patched; a clear error beats a None call
             raise RuntimeError("hc_combine: the saved vendor function was never captured")
         return _ORIG_HC_FUNC(residual, block_output, injection, int(hc_count))
+    # This entry point has no module, hence no ``rms_norm_eps``: ``-1`` keeps stage 2 off for
+    # it (nothing is published, every mix computes rstd itself).  It covers no live caller
+    # today - see the module docstring.
     return torch.ops.tileinfer.hc_combine_final(
-        residual, block_output, injection, int(hc_count)
+        residual, block_output, injection, int(hc_count), -1.0
     )
+
+
+# --------------------------------------------------------------------------- #
+# stage 2: arming the channel
+# --------------------------------------------------------------------------- #
+def _arm_fuse() -> Dict[str, Any]:
+    """Arm or disarm the ``rstd`` channel to match the frozen switches **and** the real install.
+
+    Armed means: stage 1 patched (so *our* combine kernel is the writer) and the fuse switch on.
+    Disarming installs no channel at all, and then ``serve`` never asks for one -- which is what
+    makes "fuse off" literally stage 1 rather than stage 1 plus two dead counters.
+    """
+    global _FUSE_ARMED, _FUSE_REASON
+    wanted = bool(_FUSE_ENABLED and _INSTALLED)
+    if not wanted:
+        _FUSE_ARMED = False
+        if _FUSE_ENABLED and not _INSTALLED:
+            _FUSE_REASON = "stage 1 did not install; nothing would write the channel"
+        _channel.configure(enabled=False, reason=_FUSE_REASON)
+        hc_combine.set_stats_channel(None)
+        return {"armed": False, "reason": _FUSE_REASON}
+    info = _channel.configure(enabled=True, t_max=_FUSE_T_MAX, strict=_FUSE_STRICT, reason="armed")
+    _FUSE_ARMED = True
+    hc_combine.set_stats_channel(_channel)
+    info["prewarmed"] = bool(_channel.prewarm())
+    return info
 
 
 # --------------------------------------------------------------------------- #
@@ -375,7 +497,8 @@ def install() -> Any:
             f"disabled by {_DISABLE_ENV}" if env.get("disabled_by")
             else f"disabled by default: set {_ENV}=1 to opt in (mode={_MODE_FROZEN})"
         )
-        _REPORT = {"installed": False, "reason": reason, **env}
+        _channel.configure(enabled=False, reason=f"stage 1 off ({reason})")
+        _REPORT = {"installed": False, "reason": reason, **env, "fuse": _arm_fuse()}
         logger.info("TileInfer HC.combine: %s", _REPORT["reason"])
         return _REPORT
     ok, why = hc_combine.available()
@@ -427,7 +550,7 @@ def install() -> Any:
     if probe.get("verdict") == "failed":
         _REPORT = {"installed": False, "probe": probe, "vendor": dict(_VENDOR_META),
                    "reason": "install-time bitwise probe FAILED -> vendor (nothing is patched)",
-                   **env}
+                   "fuse": _arm_fuse(), **env}
         logger.warning("TileInfer HC.combine: %s", _REPORT["reason"])
         return _REPORT
 
@@ -438,6 +561,7 @@ def install() -> Any:
                    "reason": f"patching raised {type(exc).__name__}: {exc}", **env}
         return _REPORT
 
+    fuse = _arm_fuse()
     _REPORT = {
         "installed": bool(patches["method"] or patches["module_func"]),
         "reason": "ok" if (patches["method"] or patches["module_func"]) else "no patch point took",
@@ -445,6 +569,7 @@ def install() -> Any:
         "patches": patches,
         "probe": probe,
         "vendor": dict(_VENDOR_META),
+        "fuse": fuse,
         **env,
     }
     if probe.get("verdict") == "deferred":
@@ -482,6 +607,8 @@ def uninstall() -> bool:
         if getattr(_HC_MOD, _HC_FUNCTION, None) is not _ORIG_HC_FUNC:
             setattr(_HC_MOD, _HC_FUNCTION, _ORIG_HC_FUNC)
             restored = True
+    hc_combine.set_stats_channel(None)
+    _channel.configure(enabled=False, reason="uninstalled")
     hc_combine.configure("vendor")
     _MODE = _MODE_FROZEN = "vendor"
     _ENABLED = False
@@ -506,8 +633,15 @@ def metrics() -> Dict[str, Any]:
         "default_on": _DEFAULT_ON,
         "install": _REPORT,
         "vendor": dict(_VENDOR_META),
+        # Stage 2's own switches, named apart from the channel's live state below.
+        "fuse_default_on": _FUSE_DEFAULT_ON,
+        "fuse_env_enabled": _FUSE_ENABLED,
+        "fuse_requested": bool(_FUSE_ENABLED and _ENABLED),
+        "fuse_reason_bridge": _FUSE_REASON,
         **hc_combine.metrics(),
         **{k: v for k, v in _COUNTERS.items()},
+        # Live channel state last: ``fuse_armed`` here is what actually happened, not the env.
+        **_channel.metrics(),
     }
 
 
@@ -531,6 +665,16 @@ def state() -> Dict[str, Any]:
         "patched": _PATCHED,
         "band": {"t_min": _T_MIN, "t_max": _T_MAX},
         "probe": _REPORT.get("probe"),
+        "fuse": {
+            "requested": bool(_FUSE_ENABLED),
+            "armed": bool(_FUSE_ARMED),
+            "reason": _FUSE_REASON,
+            "t_max": _FUSE_T_MAX,
+            "strict": _FUSE_STRICT,
+        },
+        "fused_hits": _channel.metrics().get("fused_hits", 0),
+        "fused_misses_stale": _channel.metrics().get("fused_misses_stale", 0),
+        "fused_misses_shape": _channel.metrics().get("fused_misses_shape", 0),
         "capture_safe": bool(hc_combine.metrics().get("capture_safe")),
         "ours_calls": hc_combine.metrics().get("ours_calls", 0),
         "delegated_calls": hc_combine.metrics().get("delegated_calls", 0),
@@ -541,7 +685,8 @@ def reset_for_tests() -> None:
     """Forget the sticky state without touching the class (the CPU unit tests rely on this)."""
     global _MODE, _MODE_FROZEN, _ENABLED, _T_MIN, _T_MAX, _INSTALLED, _PATCHED
     global _ORIG_METHOD, _ORIG_HC_FUNC, _TARGET_CLS, _HC_MOD, _REPORT, _VENDOR_META
-    global _BAD_MODE_LOGGED
+    global _BAD_MODE_LOGGED, _FUSE_ENABLED, _FUSE_ARMED, _FUSE_REASON, _FUSE_T_MAX
+    global _FUSE_STRICT
     _MODE = "vendor"
     _MODE_FROZEN = "vendor"
     _ENABLED = False
@@ -556,6 +701,13 @@ def reset_for_tests() -> None:
     _REPORT = {}
     _VENDOR_META = {}
     _BAD_MODE_LOGGED = False
+    _FUSE_ENABLED = False
+    _FUSE_ARMED = False
+    _FUSE_REASON = "not configured"
+    _FUSE_T_MAX = _channel.DEFAULT_T_MAX
+    _FUSE_STRICT = False
+    hc_combine.set_stats_channel(None)
+    _channel.reset_for_tests()
     for key in list(_COUNTERS):
         _COUNTERS[key] = 0
     hc_combine.reset_for_tests()

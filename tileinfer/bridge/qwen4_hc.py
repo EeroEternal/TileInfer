@@ -46,6 +46,7 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 
 from ..providers.capability import hc_mix as _kernel
+from . import qwen4_hc_stats_channel as _fuse_channel
 
 logger = logging.getLogger("tileinfer.bridge.qwen4_hc")
 
@@ -748,8 +749,19 @@ def _serve(x, down, up, gamma, gate, eps: float):
     _COUNTERS["ours_calls"] += 1
     if capturing:
         _COUNTERS["capture_ours_calls"] += 1
+    # P7 stage 2: the combine kernel that produced ``x`` may already have written its per-(row,
+    # stream) rstd.  ``try_consume`` is the whole stamp protocol (freshness + geometry + tensor
+    # identity) and answers ``None`` for every reason not to trust the channel; the kernel then
+    # recomputes rstd itself, which is exactly the stage-1 path.  Only asked for when the stats
+    # kernel would otherwise have produced nothing else.
+    rstd = None
+    if _fuse_channel.armed() and _kernel.stats_is_rstd_only(t, gate is not None):
+        try:
+            rstd, _why = _fuse_channel.try_consume(x, t, HC, H, eps)
+        except Exception:  # noqa: BLE001 - a hint is never worth a failed call
+            rstd = None
     try:
-        return _kernel.hc_mix(x, down, up, gamma, eps, gate, narrow=narrow_for(t))
+        return _kernel.hc_mix(x, down, up, gamma, eps, gate, narrow=narrow_for(t), rstd=rstd)
     except Exception as exc:  # noqa: BLE001 - one call costs the request, not the process
         _COUNTERS["ours_calls"] = max(0, _COUNTERS["ours_calls"] - 1)
         _COUNTERS["fallback_exception"] += 1
@@ -928,6 +940,17 @@ def metrics() -> Dict[str, Any]:
         "probe_error": _COUNTERS["probe_error"],
         "probe_inconclusive_streak": _INCONCLUSIVE_STREAK,
         "probe_max_inconclusive": PROBE_MAX_INCONCLUSIVE,
+        # P7 stage 2: how many times the stats kernel actually ran.  With the combine -> mix
+        # ``rstd`` channel live this stays 0 and ``stats_kernel_skipped`` grows instead; on the
+        # stage-1 / vendor path it grows.  Read inside the op body, so like the counters above it
+        # does not move during graph replay.
+        "stats_kernel_calls": _kernel.metrics().get("stats_kernel_calls", 0),
+        "stats_kernel_skipped": _kernel.metrics().get("stats_kernel_skipped", 0),
+        "rstd_hints": _kernel.metrics().get("rstd_hints", 0),
+        "rstd_hint_rejected": _kernel.metrics().get("rstd_hint_rejected", 0),
+        "fused_hits": _fuse_channel.metrics().get("fused_hits", 0),
+        "fused_misses_stale": _fuse_channel.metrics().get("fused_misses_stale", 0),
+        "fused_misses_shape": _fuse_channel.metrics().get("fused_misses_shape", 0),
     }
 
 

@@ -127,6 +127,12 @@ _COUNTERS: Dict[str, int] = {
     "fallback_probe": 0,
     "fallback_capture": 0,
     "kernel_errors": 0,
+    #: P7 stage 2: combines that wrote the bridge's ``rstd`` channel (+ the stamp)
+    "stats_written": 0,
+    #: stage 2: a write was reserved and then the launch raised, so it was never committed
+    "stats_aborted": 0,
+    #: stage 2: the channel refused (T > buffer after a capture, allocation refused, no eps)
+    "stats_refused": 0,
     "probe_calls": 0,
     "probe_failed": 0,
     "probe_inconclusive": 0,
@@ -143,6 +149,10 @@ _PROBE_INFO: Dict[str, Any] = {}
 _T_MIN = DEFAULT_T_MIN
 _T_MAX: Optional[int] = T_MAX
 _VENDOR: Optional[Any] = None
+#: The bridge-owned ``combine -> mix`` rstd channel (P7 stage 2).  Duck-typed on purpose: the
+#: provider knows only ``begin/commit/abort``, the bridge owns the buffer and the stamp.  Never
+#: touched on a trace surface -- every call below happens inside the custom-op body.
+_STATS_CHANNEL: Optional[Any] = None
 _WARNED = False
 
 _TRUE = {"1", "true", "yes", "on"}
@@ -198,6 +208,16 @@ def set_vendor(fn: Optional[Any]) -> None:
     _VENDOR = fn
 
 
+def set_stats_channel(channel: Optional[Any]) -> None:
+    """Inject the P7 stage-2 channel (or ``None`` to disable it).  Called by the bridge only."""
+    global _STATS_CHANNEL
+    _STATS_CHANNEL = channel
+
+
+def stats_channel() -> Optional[Any]:
+    return _STATS_CHANNEL
+
+
 def vendor_available() -> bool:
     return _VENDOR is not None
 
@@ -213,7 +233,10 @@ if _TRITON_AVAILABLE:
         block_output_ptr,
         injection_ptr,
         output_ptr,
+        rstd_ptr,
+        stamp_ptr,
         n_rows,
+        seq,              # runtime scalar: the stamp's monotonic writer id (NOT a constexpr)
         s_res,
         s_blk,
         s_inj,
@@ -222,6 +245,8 @@ if _TRITON_AVAILABLE:
         HC_COUNT: tl.constexpr,
         HAS_INJECTION: tl.constexpr,
         ROWS_PER_PROG: tl.constexpr,
+        WRITE_STATS: tl.constexpr,
+        EPS: tl.constexpr,
     ):
         """One program owns ``ROWS_PER_PROG`` whole rows (all ``HC_COUNT`` streams at once).
 
@@ -229,10 +254,28 @@ if _TRITON_AVAILABLE:
         multiply -> add -> one store`` -- because the bitwise claim is about *this* order:
         pre-narrowing ``b`` or letting the compiler contract ``r + b`` into an FMA changes the
         number of roundings.  The only structural change is the program shape.
+
+        ``WRITE_STATS`` (P7 stage 2) adds one more statement per row: the per-(row, stream)
+        ``rstd`` that ``HC.mix`` would otherwise spend 53 us re-reading these 62.9 MB for.  It is
+        computed from the **stored bf16 value**, which is exactly what the two-pass path loads,
+        and reduced with ``tl.sum(..., axis=1)`` over the same 2048-wide axis -- measured
+        bit-identical to ``_hc_stats_kernel``'s ``[BT_S, 2048]`` tile (``p7s2_reduce_tree.json``,
+        0/15360 differences).  With ``WRITE_STATS=False`` both new arguments are dead and the
+        emitted code is stage 1 byte for byte.
         """
         pid = tl.program_id(0)
         s = tl.arange(0, HC_COUNT)[:, None]
         i = tl.arange(0, GROUP_DIM)[None, :]
+        if WRITE_STATS:
+            # The stamp is the *device-side* truth of "which combine wrote this channel".
+            # Two measured traps live in this one statement (``p7s2_attr.json``, T=3840):
+            #   * ``seq`` must be a **runtime argument, never a constexpr** -- a constexpr keys
+            #     the kernel cache on the sequence number and recompiles on every layer;
+            #   * only **program 0** may store it.  Letting all 960-1920 programs write the same
+            #     4-byte address costs +19 us (rpp=4) to +104 us (rpp=2) of pure contention,
+            #     against +1.5 us for the scalar branch.  Same value either way (verified).
+            if pid == 0:
+                tl.store(stamp_ptr + tl.arange(0, 1), seq)
         for k in tl.static_range(ROWS_PER_PROG):
             row = pid * ROWS_PER_PROG + k
             if row < n_rows:
@@ -243,7 +286,13 @@ if _TRITON_AVAILABLE:
                         injection_ptr + row * s_inj + tl.arange(0, HC_COUNT)
                     ).to(tl.float32)
                     b = b * inj[:, None]
-                tl.store(output_ptr + row * s_out + s * GROUP_DIM + i, r + b)
+                o = (r + b).to(tl.bfloat16)
+                tl.store(output_ptr + row * s_out + s * GROUP_DIM + i, o)
+                if WRITE_STATS:
+                    of = o.to(tl.float32)
+                    ssq = tl.sum(of * of, axis=1)
+                    tl.store(rstd_ptr + row * HC_COUNT + tl.arange(0, HC_COUNT),
+                             tl.rsqrt(ssq / GROUP_DIM + EPS))
 
 
 # --------------------------------------------------------------------------- #
@@ -334,18 +383,33 @@ def launch(residual: torch.Tensor, block_output: torch.Tensor,
 
     ``out = residual.new_empty(...)`` is the vendor's own contract (``hc.py:489``): a new buffer,
     never ``residual`` -- the layer above keeps ``residual`` as the next block's handle.
+
+    ``p["stats"]`` (P7 stage 2, optional) is the bridge-owned channel entry for this call:
+    ``{"rstd": [rows, HC] fp32 view, "stamp": [1] int32, "seq": int, "eps": float}``.  Without it
+    the two extra pointers are the usual ``residual`` dummy and ``WRITE_STATS=False`` deletes both
+    new statements from the kernel -- i.e. the stage-1 operator, unchanged.
     """
     rows = int(p["T"])
     out = residual.new_empty(residual.shape)
     if not rows:  # the vendor also skips the launch (``if rows:``) and returns the empty tensor
         return out
     rpp = int(p["rpp"])
+    stats = p.get("stats")
+    if stats is None:
+        rstd_arg, stamp_arg, write_stats, seq, eps = residual, residual, False, 0, 0.0
+    else:
+        rstd_arg, stamp_arg, write_stats = stats["rstd"], stats["stamp"], True
+        seq = int(stats["seq"])
+        eps = float(stats["eps"])
     _combine_final_kernel[(max(1, -(-rows // rpp)),)](
         residual,
         block_output,
         residual if injection is None else injection,   # dummy pointer, never read
         out,
+        rstd_arg,
+        stamp_arg,
         rows,
+        seq,
         residual.stride(0),
         block_output.stride(0),
         0 if injection is None else injection.stride(0),
@@ -354,6 +418,8 @@ def launch(residual: torch.Tensor, block_output: torch.Tensor,
         HC_COUNT=int(p["HC"]),
         HAS_INJECTION=injection is not None,
         ROWS_PER_PROG=rpp,
+        WRITE_STATS=write_stats,
+        EPS=eps,
         num_warps=NUM_WARPS,
     )
     return out
@@ -415,6 +481,24 @@ def _make_inputs(case: Dict[str, Any], gen: torch.Generator):
     return residual, block, injection
 
 
+def case_report(residual: torch.Tensor, ref: torch.Tensor, got: torch.Tensor) -> Dict[str, Any]:
+    """The verdict record for one probe case, split out so it can be pinned on the CPU.
+
+    It reads every field off the tensors it is handed -- including ``stride0`` -- which is the
+    point: an independent review found the original test only asserted that the *string*
+    ``"stride0"`` appeared in the probe source, so hard-coding the recorded value to ``0`` still
+    passed.  With the record as its own pure function, the suite can build a padded CPU tensor and
+    require the recorded stride to be the tensor's own.
+    """
+    return {
+        "equal": bool(torch.equal(ref, got)),
+        "n_diff": int((ref != got).sum().item()),      # recorded even when equal (0)
+        "n": int(ref.numel()),
+        "max_abs": float((ref.float() - got.float()).abs().max().item()),
+        "stride0": int(residual.stride(0)),
+    }
+
+
 def _probe_one(case: Dict[str, Any], gen: torch.Generator) -> Dict[str, Any]:
     """One probe case: vendor vs ours, ``torch.equal`` (never an ULP threshold).
 
@@ -432,14 +516,7 @@ def _probe_one(case: Dict[str, Any], gen: torch.Generator) -> Dict[str, Any]:
         torch.npu.synchronize()
         # The acceptance criterion is ``torch.equal``, not an ULP threshold: an ULP gate would
         # pass exactly the regressions this probe exists to catch (design §5.4).
-        equal = bool(torch.equal(ref, got))
-        return {
-            "equal": equal,
-            "n_diff": int((ref != got).sum().item()),      # recorded even when equal (0)
-            "n": int(ref.numel()),
-            "max_abs": float((ref.float() - got.float()).abs().max().item()),
-            "stride0": int(residual.stride(0)),
-        }
+        return case_report(residual, ref, got)
     except Exception as exc:  # noqa: BLE001 - a broken case is a failed case, not a crash
         return {"equal": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
 
@@ -595,13 +672,18 @@ def _is_capturing() -> bool:
 
 
 def serve(residual: torch.Tensor, block_output: torch.Tensor,
-          injection: Optional[torch.Tensor], hc_count: int) -> torch.Tensor:
+          injection: Optional[torch.Tensor], hc_count: int,
+          eps: float = -1.0) -> torch.Tensor:
     """Public body: shape gate -> band -> fail-closed fallbacks, all inside the opaque op.
 
     Every decision here is a **python-level static** property of the tensors plus the frozen
     switches, so a captured graph cannot see two different operators.  No I/O, no logging on the
     success path, no device sync: the only thing that can raise is the kernel launch, and that
     costs one call (retire + vendor), never the process.
+
+    ``eps`` (P7 stage 2) is the module's ``rms_norm_eps``.  It is only used to publish ``rstd``
+    for ``HC.mix``; ``-1``/NaN (the caller could not read it) simply means "do not publish", and
+    then every mix computes ``rstd`` itself -- exactly the stage-1 behaviour.
     """
     p = plan(residual, block_output, injection, hc_count)
     if not _ENABLED:
@@ -632,12 +714,42 @@ def serve(residual: torch.Tensor, block_output: torch.Tensor,
         _COUNTERS["fallback_capture"] += 1
         return _delegate(residual, block_output, injection, hc_count)
     _COUNTERS["ours_calls"] += 1
+    # P7 stage 2: reserve this call's channel slot *after* every gate, so a delegated call never
+    # writes it.  ``begin`` is a "no" for every reason not to publish, never an error; a reserve
+    # that is not committed (the launch raised) leaves the previous, older seq visible.
+    channel = _STATS_CHANNEL
+    stats = None
+    if channel is not None:
+        try:
+            stats = channel.begin(p, residual.device, float(eps), capturing)
+        except Exception:  # noqa: BLE001 - publishing stats is never worth a failed call
+            stats = None
+        if stats is None:
+            _COUNTERS["stats_refused"] += 1
+    if stats is not None:
+        _COUNTERS["stats_written"] += 1
+        p = dict(p, stats=stats)
     try:
-        return launch(residual, block_output, injection, p)
+        out = launch(residual, block_output, injection, p)
     except Exception as exc:  # noqa: BLE001 - one call must not take the process down
+        if stats is not None:
+            _COUNTERS["stats_written"] = max(0, _COUNTERS["stats_written"] - 1)
+            _COUNTERS["stats_aborted"] += 1
+            try:
+                channel.abort(stats)
+            except Exception:  # noqa: BLE001 - bookkeeping must never mask the real error
+                pass
+            p = dict(p)
+            p.pop("stats", None)
         _COUNTERS["kernel_errors"] += 1
         retire(f"kernel raised {type(exc).__name__}: {exc}")
         return _delegate(residual, block_output, injection, hc_count)
+    if stats is not None:
+        try:
+            channel.commit(stats, out)
+        except Exception:  # noqa: BLE001 - an uncommitted write is a miss, not a wrong answer
+            pass
+    return out
 
 
 def retire(reason: str) -> None:
@@ -665,7 +777,7 @@ def metrics() -> Dict[str, Any]:
 
 def reset_for_tests() -> None:
     global _MODE, _ENABLED, _PROBED, _CAPTURE_SAFE, _PROBE_ACTIVE, _RETIRED_REASON
-    global _PROBE_INFO, _T_MIN, _T_MAX, _VENDOR, _WARNED
+    global _PROBE_INFO, _T_MIN, _T_MAX, _VENDOR, _WARNED, _STATS_CHANNEL
     _MODE = "vendor"
     _ENABLED = False
     _PROBED = False
@@ -677,6 +789,7 @@ def reset_for_tests() -> None:
     _T_MAX = T_MAX
     _VENDOR = None
     _WARNED = False
+    _STATS_CHANNEL = None
     for key in list(_COUNTERS):
         _COUNTERS[key] = 0
 
@@ -685,6 +798,7 @@ __all__ = [
     "HC", "H", "D", "T_MIN", "T_MAX", "DEFAULT_T_MIN",
     "ROWS_PER_PROG_BIG", "ROWS_PER_PROG_SMALL", "RPP_BIG_AT", "NUM_WARPS", "MAX_TILE_ELEMS",
     "available", "configure", "mode", "band", "in_band", "rows_per_prog", "plan", "launch",
-    "set_vendor", "vendor_available", "vendor_combine_final", "probe", "serve", "retire",
+    "set_vendor", "vendor_available", "vendor_combine_final",
+    "set_stats_channel", "stats_channel", "probe", "serve", "retire",
     "metrics", "reset_for_tests",
 ]

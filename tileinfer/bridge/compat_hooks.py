@@ -122,7 +122,10 @@ HOOKS: Dict[str, CompatHook] = {
             "program per whole row (all HC streams).  Installed only after an install-time "
             "torch.equal probe over six cases (T=1/64/3840, injection=None, fp32 injection, "
             "strided) plus a capture/replay; a mismatch patches nothing.  Opt-in: "
-            "TILEINFER_QWEN4_HC_COMBINE=1, default off"
+            "TILEINFER_QWEN4_HC_COMBINE=1, default off.  Stage 2 (same installer) additionally "
+            "publishes the per-(row,stream) rstd for HC.mix through a stamped static channel: "
+            "TILEINFER_QWEN4_HC_COMBINE_FUSE=1, needs the stage-1 switch, "
+            "TILEINFER_DISABLE_QWEN4_HC_COMBINE_FUSE=1 reverts to stage 1 verbatim.  Default off"
         ),
     ),
     "qwen4_moe_down": CompatHook(

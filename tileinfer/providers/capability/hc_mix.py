@@ -161,6 +161,44 @@ _ENV_DOWN_TILING: int = _env_down_tiling()
 #: N3: same reason.  Also frozen because the two up kernels have different signatures and a
 #: per-call flip would put two kernel variants behind one dynamo-guarded call.
 _ENV_UP_RESIDENT: int = _env_up_resident()
+
+#: P7 stage 2 counters.  ``stats_kernel_calls`` is the number that must be **0** when the
+#: ``combine -> mix`` ``rstd`` channel is live: the whole point of that channel is that this
+#: kernel never runs, so its 62.9 MB read (53.0 us at T=3840) disappears.
+_COUNTERS = {
+    "stats_kernel_calls": 0,
+    "stats_kernel_skipped": 0,
+    "rstd_hints": 0,
+    "rstd_hint_rejected": 0,
+}
+
+
+def metrics() -> dict:
+    """The stage-2 counters, for the bridge's metrics block (``hc_mix.stats_kernel_calls``)."""
+    return dict(_COUNTERS)
+
+
+def reset_counters() -> None:
+    for key in list(_COUNTERS):
+        _COUNTERS[key] = 0
+
+
+def stats_is_rstd_only(t: int, has_gate: bool) -> bool:
+    """Whether, at ``t`` tokens, ``_hc_stats_kernel`` computes **only** ``rstd``.
+
+    This is the single source of truth for "may a caller hand us ``rstd`` and skip the kernel",
+    and it mirrors ``_launch_dot``'s ``gate_for_stats = has_gate and ks > 1`` exactly:
+
+    * ``t < 2``: the vector path, no stats kernel at all;
+    * gate present and ``KS > 1`` (``2 <= t < 128``): the stats kernel *also* produces the
+      injection (it is the only place the gate dot happens at those sizes), so skipping it would
+      drop ``injection`` -- never allowed;
+    * gate present and ``KS == 1`` (``t >= 128``) or no gate at all: ``rstd`` is the only output.
+    """
+    t = int(t)
+    if t < 2:
+        return False
+    return (not has_gate) or _dot_config(t)[2] == 1
 _log = logging.getLogger(__name__)
 # One line per process so a service log shows which side of the H1 escape it started on; the
 # kernel profile is the authoritative check (down 105 vs 185 us at T=3840), this is the cheap one.
@@ -663,17 +701,26 @@ def _up_resident_config(t: int) -> Tuple[int, int, int]:
 
 
 def _launch_dot(x, down, up, gamma, rstd, lr, part, h_out, inj, gate_w, t, eps, has_gate,
-                narrow):
+                narrow, rstd_ready=False):
+    """The tl.dot path's two/three launches.  ``rstd_ready`` (P7 stage 2) means ``rstd`` was
+    already written by the combine kernel that produced ``x``, so the stats kernel -- and its
+    62.9 MB re-read -- is skipped entirely."""
     bm, bk, ks, bt, cb, n_cb = _dot_config(t)
     n_m = -(-t // bm)
     n_mb = -(-t // bt)
     gate_for_stats = has_gate and ks > 1
     bt_s = 1 if gate_for_stats else 8
-    _hc_stats_kernel[(-(-t // bt_s),)](
-        x, gamma, (gate_w if gate_for_stats else down), rstd, inj, t,
-        HAS_GATE=gate_for_stats, HAS_INJ=gate_for_stats, BT_S=bt_s, EPS=float(eps),
-        D_CONST=D, H_CONST=H, HC_CONST=HC,
-    )
+    if rstd_ready:
+        # Only reachable when ``stats_is_rstd_only(t, has_gate)`` -- i.e. the stats kernel would
+        # have produced nothing but rstd (asserted by the caller, which owns that decision).
+        _COUNTERS["stats_kernel_skipped"] += 1
+    else:
+        _hc_stats_kernel[(-(-t // bt_s),)](
+            x, gamma, (gate_w if gate_for_stats else down), rstd, inj, t,
+            HAS_GATE=gate_for_stats, HAS_INJ=gate_for_stats, BT_S=bt_s, EPS=float(eps),
+            D_CONST=D, H_CONST=H, HC_CONST=HC,
+        )
+        _COUNTERS["stats_kernel_calls"] += 1
     _hc_down_dot_kernel[(n_m * ks,)](
         x, down, gamma, rstd, lr, (part if ks > 1 else lr), inj, gate_w, t,
         KS=ks, BM=bm, BK=bk, HAS_GATE=(has_gate and ks == 1), NARROW=narrow, EPS=float(eps),
@@ -746,12 +793,20 @@ def hc_mix(
     out: Optional[torch.Tensor] = None,
     injection: Optional[torch.Tensor] = None,
     narrow: bool = False,
+    rstd: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Fused ``HC.mix``: ``(mixed [T,H] bf16, injection [T,HC] bf16 or None)``.
 
     ``x`` is the flat ``[T, 8192]`` activation (the ACLNN operator wants ``[1,T,8192]``; the
     adapter does the unsqueeze).  ``down`` is ``[256, 8192]``, ``up`` is ``[8192, 256]``,
     ``gamma`` is fp32 ``[8192]``, ``gate`` (when given) is ``[4, 8192]``.
+
+    ``rstd`` (P7 stage 2, optional) is a caller-supplied fp32 ``[T, HC]`` reciprocal-RMS written
+    by the *combine* kernel that produced ``x``.  It is used **only** when
+    :func:`stats_is_rstd_only` says the stats kernel would have produced nothing else, and only
+    after a shape/dtype/stride check; anything unexpected is counted
+    (``rstd_hint_rejected``) and the kernel recomputes it -- this operator is never allowed to be
+    wrong because of a hint.
     """
     if not _TRITON_AVAILABLE:
         raise RuntimeError(f"triton is not available: {_TRITON_ERROR}")
@@ -780,14 +835,29 @@ def hc_mix(
     if t >= 2:
         # tl.dot path: weights are streamed once per program instead of once per token.
         bm, bk, ks, bt, cb, n_cb = _dot_config(t)
-        rstd = torch.empty((t, HC), dtype=torch.float32, device=x.device)
+        rstd_ready = bool(
+            rstd is not None
+            and stats_is_rstd_only(t, has_gate)
+            and rstd.dtype is torch.float32
+            and rstd.device == x.device
+            and tuple(rstd.shape) == (t, HC)
+            and rstd.stride(0) == HC
+            and rstd.stride(1) == 1
+        )
+        if rstd is not None:
+            if rstd_ready:
+                _COUNTERS["rstd_hints"] += 1
+            else:
+                _COUNTERS["rstd_hint_rejected"] += 1
+        if not rstd_ready:
+            rstd = torch.empty((t, HC), dtype=torch.float32, device=x.device)
         part = (torch.empty((ks, t, RANK), dtype=torch.float32, device=x.device)
                 if ks > 1 else lr)
         # N2: no ``xn`` buffer on this path.  The kernel re-derives the normalised activation
         # from ``x``/``gamma``/``rstd`` per tile; allocating it was 63 MB at T=3840 that no
         # kernel argument ever read.
         _launch_dot(x, down, up, gamma, rstd, lr, part, h_out, inj, gate_w, t, eps,
-                    has_gate, narrow)
+                    has_gate, narrow, rstd_ready=rstd_ready)
         return h_out, (inj if has_gate else None)
 
     # T=1 keeps the per-token vector path, which has to publish the normalised activation for
@@ -841,6 +911,9 @@ __all__ = [
     "available",
     "unavailable_reason",
     "hc_mix",
+    "stats_is_rstd_only",
+    "metrics",
+    "reset_counters",
     "pick_blocks",
     "HC",
     "H",

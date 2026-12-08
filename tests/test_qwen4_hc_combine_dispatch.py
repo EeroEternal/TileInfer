@@ -112,16 +112,32 @@ def _arm(monkeypatch, *, mode="auto", t_min=1, probe_ok=True, capturing=False, l
 # --------------------------------------------------------------------------- #
 # switches: default off, explicit opt-in, unknown value = vendor
 # --------------------------------------------------------------------------- #
-def test_default_is_off_and_no_patch_point_is_touched(monkeypatch) -> None:
-    assert bridge._DEFAULT_ON is False
+def test_the_default_arms_it_and_install_still_fails_closed_without_a_device(monkeypatch) -> None:
+    """The shipped default is ``auto``; what must not change is that a box that cannot probe
+    patches nothing (``_ORIG_METHOD`` stays ``None``, both patch points untouched)."""
+    assert bridge._DEFAULT_ON is True
+    env = bridge.configure_from_env()
+    assert env["mode"] == "auto" and env["enabled"] is True
+    assert bridge.enabled() is True
+    assert kernel.in_band(3840) is True
+
+    # Force the *provider* gate shut instead of relying on the box: this suite can run on a
+    # machine whose cards are free, in which case ``install()`` really patches the vendor class
+    # and that process-global change would leak into every later test in the file.
+    monkeypatch.setattr(kernel, "available", lambda: (False, "no device (test)"))
+    report = bridge.install()
+    assert report["mode"] == "auto"
+    assert report["installed"] is False
+    assert "no device (test)" in report["reason"]
+    assert bridge._ORIG_METHOD is None and bridge._TARGET_CLS is None
+
+
+def test_the_switch_off_reports_vendor_and_touches_nothing(monkeypatch) -> None:
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_COMBINE", "0")
     env = bridge.configure_from_env()
     assert env["mode"] == "vendor" and env["enabled"] is False
-    assert bridge.enabled() is False
-    assert kernel.in_band(3840) is False
-
     report = bridge.install()
     assert report["installed"] is False
-    assert "disabled by default" in report["reason"]
     assert str(bridge._ENV) in report["reason"]
     assert bridge._ORIG_METHOD is None and bridge._TARGET_CLS is None
 
@@ -131,7 +147,7 @@ def test_explicit_opt_in_turns_the_replacement_on(monkeypatch) -> None:
     env = bridge.configure_from_env()
     assert env["mode"] == "auto" and env["enabled"] is True
     assert bridge.enabled() is True
-    assert bridge.metrics()["default_on"] is False
+    assert bridge.metrics()["default_on"] is True
 
 
 @pytest.mark.parametrize("value", ["0", "false", "no", "off", "FALSE"])
@@ -402,7 +418,30 @@ def test_the_probe_verdict_is_torch_equal_not_a_ulp_gate() -> None:
 
 
 def test_the_probe_records_the_strides_it_was_given() -> None:
-    assert "stride0" in inspect.getsource(kernel._probe_one)
+    """The recorded stride must be the tensor's own, not a constant.
+
+    Pinned on the CPU through ``case_report`` (the pure record builder), because a test that only
+    greps the probe source for the string ``"stride0"`` passes even when the field is hard-coded
+    to ``0`` -- an independent review mutated exactly that and the old assertion stayed green.
+    """
+    rows, dim, hc = 8, 64, 4
+    packed = torch.randn(rows, dim, dtype=torch.bfloat16)
+    padded = torch.randn(rows, 2 * dim, dtype=torch.bfloat16)[:, :dim]   # stride(0) == 2*dim
+    assert packed.stride(0) == dim and padded.stride(0) == 2 * dim
+    ref = torch.zeros(rows, dim, dtype=torch.bfloat16)
+
+    r_packed = kernel.case_report(packed, ref, ref.clone())
+    r_padded = kernel.case_report(padded, ref, ref.clone())
+    assert r_packed["stride0"] == packed.stride(0) == dim
+    assert r_padded["stride0"] == padded.stride(0) == 2 * dim
+    assert r_packed["stride0"] != r_padded["stride0"], "the field must distinguish two layouts"
+    # the rest of the record is still the bitwise verdict, and it still catches a real difference
+    same = kernel.case_report(packed, ref, ref.clone())
+    assert same["equal"] is True and same["n_diff"] == 0 and same["max_abs"] == 0.0
+    one_ulp = ref.clone()
+    one_ulp.view(torch.int16)[0, 0] += 1
+    bad = kernel.case_report(packed, ref, one_ulp)
+    assert bad["equal"] is False and bad["n_diff"] == 1
 
 
 def test_the_probe_defers_without_a_device(monkeypatch) -> None:
@@ -588,20 +627,35 @@ def test_the_trace_surface_is_one_op_call(monkeypatch) -> None:
     seen = {}
     sentinel = torch.ones((2, 8192), dtype=torch.bfloat16)
 
-    def fake_serve(residual, block_output, injection, hc_count):
+    def fake_serve(residual, block_output, injection, hc_count, eps=-1.0):
         seen["hc"] = int(hc_count)
+        seen["eps"] = float(eps)
         return sentinel
 
     monkeypatch.setattr(kernel, "serve", fake_serve)
     bridge._ENABLED = True
     bridge._MODE_FROZEN = "auto"
-    module = types.SimpleNamespace(_textgr_enabled=True, hc_count=4)
+    module = types.SimpleNamespace(_textgr_enabled=True, hc_count=4,
+                                   config=types.SimpleNamespace(rms_norm_eps=1e-5))
     original = _SpyOriginal()
     out = bridge._combine_impl(module, torch.zeros((2, 8192), dtype=torch.bfloat16),
                                torch.zeros((2, 2048), dtype=torch.bfloat16),
                                torch.zeros((2, 4), dtype=torch.bfloat16), original)
     assert out is sentinel and seen["hc"] == 4
+    # P7 stage 2: the module's own ``rms_norm_eps`` is what the combine op is told, i.e. the same
+    # number ``_mix_impl`` later reads from the same attribute - the channel's rstd uses it.
+    assert seen["eps"] == 1e-5
     assert original.calls == 0, "the vendor method must not also run"
+
+
+def test_a_module_without_config_reports_no_eps_so_nothing_is_published() -> None:
+    # Fail-closed: no ``config`` (or no ``rms_norm_eps``) must not guess an epsilon, because a
+    # wrong eps would make the channel's rstd differ from the one the stats kernel computes.
+    assert bridge._module_eps(types.SimpleNamespace()) == -1.0
+    assert bridge._module_eps(types.SimpleNamespace(config=object())) == -1.0
+    assert bridge._module_eps(
+        types.SimpleNamespace(config=types.SimpleNamespace(rms_norm_eps=None))
+    ) == -1.0
 
 
 def test_the_textgr_early_out_is_preserved() -> None:
@@ -725,7 +779,7 @@ def test_the_metrics_dump_carries_the_hc_combine_block() -> None:
                 "delegated_calls", "fallback_shape", "fallback_band", "fallback_capture",
                 "kernel_errors"):
         assert key in block, key
-    assert block["default_on"] is False
+    assert block["default_on"] is True
     assert block["band"]["t_min"] == 1
 
 
