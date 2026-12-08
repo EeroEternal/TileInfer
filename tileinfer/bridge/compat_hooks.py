@@ -128,6 +128,27 @@ HOOKS: Dict[str, CompatHook] = {
             "TILEINFER_DISABLE_QWEN4_HC_COMBINE_FUSE=1 reverts to stage 1 verbatim.  Default off"
         ),
     ),
+    "qwen4_cann_sig": CompatHook(
+        name="qwen4_cann_sig",
+        kind="signature_compat",
+        target=(
+            "torch.ops.cann_ops_transformer.lightning_indexer_metadata"
+            " (pybind binding behind cann_ops_transformer ... lightning_indexer.py:287)"
+        ),
+        installer="tileinfer.bridge.qwen4_cann_sig:install",
+        disable_env="TILEINFER_DISABLE_CANN_SIG_ADAPTER",
+        delete_when=(
+            "the CANN image and .work/cann930 agree on lightning_indexer_metadata's arity, or "
+            "the JIT extension cache is keyed by CANN version instead of op name"
+        ),
+        evidence=".work/qwen4/design/R3_CANNSIG.md",
+        notes=(
+            "the 9.3.0.P253 python wrapper appends _calculate_metadata_size(device) (17 "
+            "positional args) to a binding compiled from the 9.3.0 source (16); the surplus "
+            "trailing int is derived and the 16-parameter build hardcodes 1024, so dropping it "
+            "is shape-identical (int32[1024]).  Schema-driven pad/trim, no IO on the call path"
+        ),
+    ),
     "qwen4_moe_down": CompatHook(
         name="qwen4_moe_down",
         kind="monkeypatch",
@@ -331,6 +352,7 @@ def install_compat_hook(name: str) -> InstallResult:
 #: own ``install()`` stays fail-closed (missing vendor symbol, wrong env value -> not installed,
 #: with a reason that the self-report prints).
 BRINGUP_HOOKS: tuple[str, ...] = (
+    "qwen4_cann_sig",
     "qwen4_hc_combine",
     "qwen4_moe_down",
     "qwen4_moe_init",

@@ -16,6 +16,22 @@ from tileinfer.bridge import compat_hooks, selfreport
 
 
 @pytest.fixture(autouse=True)
+def _stub_vendor_sig_adapter(monkeypatch):
+    """Keep this CPU unit test off the vendor package.
+
+    ``qwen4_cann_sig`` is always-on (no enable switch), so the real bring-up pass would
+    ``import cann_ops_transformer``/``torch_npu`` here: a ~40 s side effect that has nothing to
+    do with the wiring under test.  Its own suite covers the installer.
+    """
+    from tileinfer.bridge import qwen4_cann_sig
+
+    monkeypatch.setattr(
+        qwen4_cann_sig, "install",
+        lambda: {"installed": False, "reason": "stubbed in bridge unit tests"},
+    )
+
+
+@pytest.fixture(autouse=True)
 def _clean_hooks():
     compat_hooks.reset_compat_hooks()
     yield
@@ -25,6 +41,7 @@ def _clean_hooks():
 def test_every_env_gated_feature_is_in_the_bringup_pass() -> None:
     """A hook that no plan selects is dead unless the pass calls it: keep the list explicit."""
     assert set(compat_hooks.BRINGUP_HOOKS) == {
+        "qwen4_cann_sig",
         "qwen4_hc_combine",
         "qwen4_moe_down",
         "qwen4_moe_init",

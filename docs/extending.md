@@ -214,6 +214,30 @@ compat hook、seam 都返回 `InstallResult(ok/installed/skipped/failed/detail)`
 | `StateLayout` | `tileinfer/models/state_layout.py` | 计算逻辑 state、Ascend 页对齐后的 shape、blocks；LFM3 short-conv 已完成迁移 |
 | `CompatHook` | `tileinfer/bridge/compat_hooks.py` | 统一登记 vendor monkeypatch / platform guard / rope patch / model-side numeric fix，带 disable env、delete_when 和 evidence；Nemotron/LFM3 已接入 |
 
+### 3.4.1 CANN 算子签名 compat hook（`qwen4_cann_sig`）
+
+厂商 python wrapper 与它调用的编译产物**不是一个版本**时，`torch.library` 的 schema 仍然会
+接受调用，错误在下一层 pybind 才出现（`TypeError: incompatible function arguments`），
+这类失败用 schema 层的参数校验看不出来，也不是"换库"能解决的。`tileinfer/bridge/qwen4_cann_sig.py`
+把这类漂移收敛成**一个 op、一条纯参数变换**：
+
+| 项 | 内容 |
+|---|---|
+| 装什么 | 通过厂商自己的 `OpBuilder.load` 缝，给 `lightning_indexer_metadata` 的 pybind 属性套一层 |
+| 判定依据 | 安装时读 `torch.ops.cann_ops_transformer.<op>._schemas`，解析出位置参数个数、每个位置是 `Tensor` / `Optional[Tensor]` / `int` / `str` / `float`、是否必填、默认值 |
+| 补齐 | 调用位置参数**少于**绑定参数、且缺的每个位置在 schema 里都是"可选且有默认值" → 按顺序补 `None` / 解析出的默认值 |
+| 截断 | 调用参数**多于**绑定参数、且多出来的位置**超出 schema 声明的槽位**（厂商内部派生量，不是调用方数据）、且都是标量 → 丢掉尾部；本仓库的实际用例就是 17→16 的 `metadataSize`，16 参数构建硬编码 1024，输出同为 `int32[1024]` |
+| 透传 | 参数个数匹配时原样转发（不复制、不改 kwargs） |
+| 拒绝 | 缺必填 Tensor、或多余参数里有 Tensor → 不猜，直接调用原函数让 pybind 抛原始错误 |
+| fail-open | 拿不到包/schema、解析失败、打补丁失败 → 一条 WARNING + `errors+=1`，厂商路径原样运行 |
+| 关闭 | `TILEINFER_DISABLE_CANN_SIG_ADAPTER=1`（需新进程）；`TILEINFER_CANN_SIG_OP` / `..._BUILDER` 可换 op |
+| 观测 | metrics dump 的 `cann_sig`：`installed / op / schema_slots / native_arity / padded_calls / trimmed_calls / adapted_calls / passthrough_calls / errors / reason`；退出时另打一行 INFO |
+| 图安全 | 调用路径上只有整数计数与元组拼接：不打日志、不做 IO、不查设备 |
+| 删除条件 | CANN 镜像与 `.work/cann930` 的 arity 一致，或 JIT 扩展缓存按 CANN 版本而非 op 名分目录 |
+
+测试：`tests/test_cann_sig_adapter.py`（schema 解析、补齐位置、透传、17→16 截断、缺必填时抛原错、
+install fail-open、计数），全部 CPU 可跑。真实链路的证据见 `.work/qwen4/design/R3_CANNSIG.md`。
+
 ### 3.5 v2 归档规则（硬约束）
 
 **`tileinfer/vllm/` 已于 2026-11-16 归档到 `legacy/v2/tileinfer/vllm/`；它不在安装包内，
