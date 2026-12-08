@@ -84,14 +84,23 @@ def _write_channel(rows: int = T, hc: int = HC, gd: int = GD, eps: float = EPS,
 # --------------------------------------------------------------------------- #
 # switches: default off, needs stage 1, hard disable wins
 # --------------------------------------------------------------------------- #
-def test_the_fuse_is_off_by_default() -> None:
+def test_the_fuse_is_on_by_default_and_still_needs_stage_1() -> None:
+    """Shipped default is armed, but the *gate* that matters is stage 1: turn it off and the
+    channel must stand down even with the fuse switch untouched."""
     env = bridge.configure_from_env()
-    assert env["fuse_env"] is False
-    assert env["fuse_armed"] is False
-    assert bridge.metrics()["fuse_default_on"] is False
+    assert env["fuse_env"] is True
+    assert env["fuse_armed"] is True
+    assert bridge.metrics()["fuse_default_on"] is True
+    # the channel itself is only armed by ``install()``; the *switch* is what this asserts
+
+
+def test_the_fuse_switch_off_still_stands_the_channel_down(monkeypatch) -> None:
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_COMBINE_FUSE", "0")
+    env = bridge.configure_from_env()
+    assert env["fuse_env"] is False and env["fuse_armed"] is False
+    assert "off by default" in env["fuse_reason"] or "explicit" in env["fuse_reason"]
     assert channel.armed() is False
     assert kernel.stats_channel() is None
-    assert "off by default" in env["fuse_reason"]
 
 
 def test_the_fuse_needs_stage_1(monkeypatch) -> None:
@@ -229,6 +238,7 @@ def test_install_of_stage_1_alone_leaves_the_channel_dark(monkeypatch) -> None:
     _FakeVendor(monkeypatch)
     _allow(monkeypatch)
     monkeypatch.setenv("TILEINFER_QWEN4_HC_COMBINE", "1")
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_COMBINE_FUSE", "0")   # the fuse is on by default now
     report = bridge.install()
     assert report["installed"] is True and report["fuse"]["armed"] is False
     assert channel.armed() is False and kernel.stats_channel() is None

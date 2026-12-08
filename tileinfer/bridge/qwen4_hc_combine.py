@@ -140,9 +140,18 @@ _ENABLED = False
 _T_MIN = hc_combine.DEFAULT_T_MIN
 _T_MAX: Optional[int] = hc_combine.T_MAX
 
-#: Stage 2 is **off by default** and additionally requires stage 1 to be armed: the channel is
+#: Stage 2 is **on by default** and additionally requires stage 1 to be armed: the channel is
 #: written by *our* combine kernel, so with the vendor combine running there is nothing to read.
-_FUSE_DEFAULT_ON = False
+#:
+#: Flipped after the device-keyed fix (``290ade3``) and a re-run of the same service protocol:
+#: both ranks now drop from 80 to **2** ``_hc_stats_kernel`` calls per 4K prefill, and the
+#: fixed-set delta is **-8.666 ms / 4K forward** (TP=2 combined; -8.466 from the removed stats
+#: kernels, +0.169 from the extra work inside combine, residual -0.369 ms = 0.183%).  The 2
+#: survivors are not a geometry the channel cannot serve -- their input shapes are identical to
+#: the fused ones -- they are the 2 ``try_consume`` calls per forward that land on an already
+#: consumed slot (the same write read by a second consumer).  Those fall back bitwise, so the
+#: steady state trades 2 x 53 us to save 78 x 53 us; do not "fix" that without a new measurement.
+_FUSE_DEFAULT_ON = True
 _FUSE_ENABLED = False
 _FUSE_ARMED = False
 _FUSE_REASON = "not configured"
