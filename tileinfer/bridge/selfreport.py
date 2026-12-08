@@ -7,7 +7,7 @@ work that cannot be seen failing is indistinguishable from performance work that
 
 Contract:
 
-* **one line per process**, always, and all four features are always in it - a missing column
+* **one line per process**, always, and every known feature is always in it - a missing column
   is itself a bug, so the report never filters;
 * the line is ``[tileinfer] pid=<pid> rank=<rank> features <name>=<status>(<short reason>) ...``
   and it is built from state the feature itself publishes (no inference from env alone);
@@ -37,8 +37,10 @@ logger = logging.getLogger("tileinfer.bridge")
 
 _TRUE = {"1", "true", "yes", "on"}
 
-#: The four features this report is contracted to name on every line, in this order.
-KNOWN_FEATURES = ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down")
+#: The features this report is contracted to name on every line, in this order.  ``hc_combine``
+#: (P7) is here from the start even though it is opt-in: an opt-in feature is exactly the kind
+#: whose "the switch is on and nothing happened" failure must be visible.
+KNOWN_FEATURES = ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine")
 
 STATUS_INSTALLED = "installed"
 STATUS_REQUESTED_NOT_INSTALLED = "requested-but-not-installed"
@@ -177,6 +179,17 @@ def feature_states() -> List[Dict[str, Any]]:
         installed=md_installed,
         reason=str(md.get("reason") or ("ok" if md_installed else "not installed")),
         state=md,
+    )
+
+    hcc = _block("tileinfer.bridge.qwen4_hc_combine")
+    hcc_installed = bool(hcc.get("installed"))
+    add(
+        "hc_combine",
+        "TILEINFER_QWEN4_HC_COMBINE",
+        requested=_truthy("TILEINFER_QWEN4_HC_COMBINE"),
+        installed=hcc_installed,
+        reason=str(hcc.get("reason") or ("ok" if hcc_installed else "not installed")),
+        state=hcc,
     )
     return rows
 

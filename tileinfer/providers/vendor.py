@@ -134,6 +134,24 @@ VENDOR_PROVIDERS: Dict[Capability, ProviderSpec] = {
         ),
         delete_when="never - this is the baseline",
     ),
+    Capability.HC_COMBINE: ProviderSpec(
+        capability=Capability.HC_COMBINE,
+        name="vllm_ascend.hc_combine_final",
+        # Module path, not a ``"module:Class"`` locator: outside ``bridge/`` a locator string is
+        # an engine import in disguise (``tests/test_layer_deps.py``), and the vendor class here
+        # is reached by the bridge, never by a plan.
+        impl="vllm_ascend.ops.triton.qwen4_exp.hc",
+        source="vendor",
+        graphable=True,
+        graph_safe=True,
+        parallel=_VENDOR_PARALLEL,
+        measured_ratio=1.0,
+        evidence=(
+            "baseline: the operator is already inside ACLGraph (C3prof_B1 profile; the 124.26 us "
+            "call there is the kernel this capability is about)"
+        ),
+        delete_when="never - this is the baseline",
+    ),
     Capability.QUANT_VERIFY: ProviderSpec(
         capability=Capability.QUANT_VERIFY,
         name="vllm_ascend.quantization",

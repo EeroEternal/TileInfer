@@ -1,0 +1,561 @@
+"""Qwen4 ``HC.combine`` bridge: replace ``AscendTextGatedResidual.combine`` with our kernel.
+
+The call site
+-------------
+``vllm_ascend/models/qwen4_exp/hc_fused.py:92`` ::
+
+    def combine(self, hidden_states, block_output, injection):
+        if not getattr(self, "_textgr_enabled", True):
+            return super().combine(hidden_states, block_output, injection)
+        return combine_final(hidden_states, block_output, injection, self.hc_count)
+
+and ``combine_final`` (``hc.py:541``) calls the custom op
+``torch.ops.vllm.qwen4_exp_ascend_hc_combine_final``, which wraps
+``_hc_combine_final_kernel`` (``hc.py:439``).  There are **two** callers and both go through the
+*method*: ``hc_fused.py:96`` (the layer's own ``combine``/``combine_and_mix``) and
+``mtp.py:228`` (``layer.mlp_hyper_connection.combine(...)``).  So patching the method once covers
+both, which is why this is the primary patch point.
+
+The ``_textgr_enabled`` early-out is **copied, not swallowed**: when the module was built without
+the CANN operator it falls through to ``super().combine`` -- i.e. the *upstream vLLM* path
+(``vllm/models/qwen4_exp/amd/hyperconnection.py``), which is a different numeric path from the
+Ascend Triton kernel.  Serving that case from our kernel would be a behaviour change on a
+configuration we never measured.
+
+Two patch points, either one failing is not fatal
+-------------------------------------------------
+1. **primary** -- ``AscendTextGatedResidual.combine``: covers ``hc_fused.py:96`` and ``mtp.py:228``
+   (the MTP layer calls the method too).  Restored verbatim by :func:`uninstall`.
+2. **redundant** -- the module attribute ``vllm_ascend.ops.triton.qwen4_exp.hc._hc_combine_final``.
+   It is the python function behind the vendor custom op.  Measured caveat, stated up front:
+   ``direct_register_custom_op`` captured that object at import, so re-binding the module
+   attribute does **not** change the registered op -- this point only covers a *direct* caller of
+   the module name (there is none today).  It is installed anyway because it is the only
+   python-level name left, it costs nothing, and it is the spot a future vendor refactor would
+   start calling; the primary point is what actually carries the coverage.
+
+Env (all read **once**, in ``install()``; nothing on the trace surface touches ``os.environ``)
+---------------------------------------------------------------------------------------------
+=========================================  ==================================================
+``TILEINFER_DISABLE_QWEN4_HC_COMBINE=1``   no hook at all: the vendor module is never even
+                                           imported by this bridge (``compat_hooks`` skips it
+                                           first), the class is never touched
+``TILEINFER_QWEN4_HC_COMBINE=0|1``         explicit opt-in.  **Default off**
+                                           (``_DEFAULT_ON = False``): with the switch unset
+                                           nothing is patched and "go back to the vendor" is
+                                           literally the untouched method
+``TILEINFER_QWEN4_HC_COMBINE=auto|ours``   the two explicit arms (``ours`` ignores the band)
+``TILEINFER_QWEN4_HC_COMBINE_MIN_T=<int>`` the band's lower edge (default ``1``: decode T=1 does
+                                           not lose, 1.977 vs 1.988 us)
+=========================================  ==================================================
+
+Fail-closed
+-----------
+``install()`` runs the provider's install-time probe **before** any substitution: six cases
+(``T in {1, 64, 3840}``, ``injection=None``, an fp32 injection, a non-contiguous ``stride(0)``)
+compared with ``torch.equal`` -- not an ULP threshold -- plus a capture/replay of a captured call.
+A ``failed`` verdict leaves the vendor path completely unwired (the method is not replaced, the
+module attribute is not touched).  A ``deferred`` verdict (no device in this process, e.g. the API
+server) still patches, and the op body re-probes on its first real call, delegating until it
+passes -- the same rule ``bridge/qwen4_hc.py`` and ``bridge/qwen4_moe_init.py`` use.
+
+Why an opaque custom op (and why nothing happens on the trace surface)
+---------------------------------------------------------------------
+``HC_COMBINE_RETRACTION.md``'s crash was a probe writing a log file **inside the traced function
+body**, not monkeypatching per se.  So: dynamo sees exactly one ``torch.ops.tileinfer.*`` node
+(``torch.library.custom_op`` + ``register_fake``), and ``_combine_impl`` contains three statements
+-- an attribute read, a frozen-constant check and the op call.  Every decision (band, shape,
+probe, capture verdict, counters) lives in the op body, which never runs during tracing or
+replay.  There is no ``.item()``, no allocation, no logging and no device query on that surface.
+
+Layering: L5 (``bridge/``) -- the only place allowed to import vllm-ascend, and it does so inside
+``install()`` so a CPU box or a bare ``import tileinfer`` never touches the engine.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any, Dict, Optional
+
+import torch
+
+from ..providers.capability import hc_combine
+
+logger = logging.getLogger("tileinfer.bridge.qwen4_hc_combine")
+
+__all__ = [
+    "install",
+    "uninstall",
+    "metrics",
+    "state",
+    "enabled",
+    "configure_from_env",
+    "reset_for_tests",
+    "_combine_impl",
+    "_register_ops",
+]
+
+#: Default **off**: this replacement is opt-in until an independent bitwise check and a
+#: service-level A/B exist (``.work/qwen4/design/P7_IMPL.md``).  Flipping this constant is the
+#: one-line change that ships it, and it must not happen before those two exist.
+_DEFAULT_ON = False
+
+_ENV = "TILEINFER_QWEN4_HC_COMBINE"
+_DISABLE_ENV = "TILEINFER_DISABLE_QWEN4_HC_COMBINE"
+_TMIN_ENV = "TILEINFER_QWEN4_HC_COMBINE_MIN_T"
+
+_TARGET_MODULE = "vllm_ascend.models.qwen4_exp.hc_fused"
+_TARGET_CLASS = "AscendTextGatedResidual"
+_TARGET_METHOD = "combine"
+_HC_MODULE = "vllm_ascend.ops.triton.qwen4_exp.hc"
+_HC_FUNCTION = "_hc_combine_final"
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+_VALID_MODES = ("vendor", "auto", "ours")
+
+_MODE = "vendor"
+_MODE_FROZEN = "vendor"
+_ENABLED = False
+_T_MIN = hc_combine.DEFAULT_T_MIN
+_T_MAX: Optional[int] = hc_combine.T_MAX
+
+_INSTALLED = False
+_PATCHED = False
+_ORIG_METHOD: Optional[Any] = None
+_ORIG_HC_FUNC: Optional[Any] = None
+_TARGET_CLS: Optional[Any] = None
+_HC_MOD: Optional[Any] = None
+_REPORT: Dict[str, Any] = {}
+_VENDOR_META: Dict[str, Any] = {}
+_OPS_REGISTERED = False
+_BAD_MODE_LOGGED = False
+
+_COUNTERS: Dict[str, int] = {
+    #: an unparseable ``TILEINFER_QWEN4_HC_COMBINE`` value: fail-closed to vendor, counted once
+    "bad_mode": 0,
+    "install_calls": 0,
+    "patched_method": 0,
+    "patched_module_func": 0,
+}
+
+
+# --------------------------------------------------------------------------- #
+# environment (the only place that reads it)
+# --------------------------------------------------------------------------- #
+def _env_mode() -> str:
+    """Parse ``TILEINFER_QWEN4_HC_COMBINE`` strictly; an unknown value means **vendor**.
+
+    A typo must not silently mean "on": a mis-spelled A/B arm would otherwise put an unproven
+    path in the serving graph.  Unset/empty means ``auto`` only when ``_DEFAULT_ON`` says so.
+    """
+    global _BAD_MODE_LOGGED
+    raw = os.environ.get(_ENV)
+    if raw is None or not str(raw).strip():
+        return "auto" if _DEFAULT_ON else "vendor"
+    value = str(raw).strip().lower()
+    if value in _VALID_MODES:
+        return value
+    if value in _TRUE:
+        return "auto"
+    if value in _FALSE:
+        return "vendor"
+    if not _BAD_MODE_LOGGED:
+        _BAD_MODE_LOGGED = True
+        _COUNTERS["bad_mode"] += 1
+        logger.warning(
+            "TileInfer HC.combine: invalid %s=%r; known values are %s, 0/1 or "
+            "auto/ours/vendor - using the vendor path",
+            _ENV, raw, sorted(_VALID_MODES),
+        )
+    return "vendor"
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return int(default)
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("TileInfer HC.combine: ignoring non-integer %s=%r", name, raw)
+        return int(default)
+
+
+def configure_from_env() -> Dict[str, Any]:
+    """Read every switch **once** and freeze it into module state (and into the provider).
+
+    Kept off the trace surface on purpose: dynamo constant-folds ``os.environ.get``, so a
+    "hot-switchable A/B" read there would silently stop being switchable.
+    """
+    global _MODE, _MODE_FROZEN, _ENABLED, _T_MIN, _T_MAX
+    disabled = os.environ.get(_DISABLE_ENV, "").strip().lower() in _TRUE
+    mode = "vendor" if disabled else _env_mode()
+    _MODE = _MODE_FROZEN = mode
+    _ENABLED = mode != "vendor"
+    _T_MIN = _env_int(_TMIN_ENV, hc_combine.DEFAULT_T_MIN)
+    _T_MAX = hc_combine.T_MAX
+    hc_combine.configure(mode, t_min=_T_MIN, t_max=_T_MAX)
+    return {
+        "mode": _MODE_FROZEN,
+        "enabled": _ENABLED,
+        "disabled_by": _DISABLE_ENV if disabled else "",
+        "t_min": _T_MIN,
+        "t_max": _T_MAX,
+    }
+
+
+def enabled() -> bool:
+    """Whether the replacement is armed (frozen switch)."""
+    return _ENABLED
+
+
+# --------------------------------------------------------------------------- #
+# the trace surface (the only code dynamo ever inlines)
+# --------------------------------------------------------------------------- #
+def _combine_impl(module: Any, hidden_states: torch.Tensor, block_output: torch.Tensor,
+                  injection: Optional[torch.Tensor], original: Any):
+    """One opaque op call.  This is the whole trace surface.
+
+    Three statements, all safe for dynamo: an attribute read (``_textgr_enabled``), a check of
+    **frozen python constants**, and the op call.  No environment read, no counter, no device
+    query, no ``int(shape)`` -- those live in the op body (``hc_combine.serve``) and are
+    invisible to tracing.  The saved vendor method is reached only for the two cases a custom op
+    must not express: the module fell back to *upstream* vLLM (``_textgr_enabled`` false), or
+    this process is on the vendor arm.
+    """
+    if not getattr(module, "_textgr_enabled", True):
+        return original(module, hidden_states, block_output, injection)
+    if not _ENABLED or _MODE_FROZEN == "vendor":
+        return original(module, hidden_states, block_output, injection)
+    return torch.ops.tileinfer.hc_combine_final(
+        hidden_states, block_output, injection, int(module.hc_count)
+    )
+
+
+# --------------------------------------------------------------------------- #
+# torch.library custom op: one node for dynamo, and a real capture-time branch
+# --------------------------------------------------------------------------- #
+def _register_ops() -> None:
+    global _OPS_REGISTERED
+    if _OPS_REGISTERED:
+        return
+
+    @torch.library.custom_op("tileinfer::hc_combine_final", mutates_args=())
+    def hc_combine_final(
+        residual: torch.Tensor,
+        block_output: torch.Tensor,
+        injection: Optional[torch.Tensor],
+        hc_count: int,
+    ) -> torch.Tensor:
+        return hc_combine.serve(residual, block_output, injection, int(hc_count))
+
+    @hc_combine_final.register_fake
+    def _(residual, block_output, injection, hc_count):
+        # shape/dtype only - never a data read, so it also works under dynamic shapes
+        return residual.new_empty(residual.shape)
+
+    _OPS_REGISTERED = True
+
+
+# --------------------------------------------------------------------------- #
+# vendor metadata (recorded, never judged - design §5.4)
+# --------------------------------------------------------------------------- #
+def _vendor_meta(hc_mod: Any) -> Dict[str, Any]:
+    """Log which vendor kernel this process is replacing: block size + source hash.
+
+    Not part of any decision: the pass/fail verdict belongs to the ``torch.equal`` probe alone.
+    It exists so that after a vendor upgrade the service log answers "did the thing we replaced
+    change?" without a second investigation.
+    """
+    meta: Dict[str, Any] = {}
+    try:
+        meta["block_size"] = int(getattr(hc_mod, "_HC_COMBINE_FINAL_BLOCK_SIZE", -1))
+    except Exception as exc:  # noqa: BLE001 - reporting must never break install
+        meta["block_size"] = f"unreadable: {type(exc).__name__}"
+    try:
+        import hashlib
+        import inspect
+        import textwrap
+
+        kernel = getattr(hc_mod, "_hc_combine_final_kernel", None)
+        fn = getattr(kernel, "fn", kernel)  # triton JITFunction wraps the python function
+        source = textwrap.dedent(inspect.getsource(fn))
+        meta["kernel_sha256"] = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        meta["kernel_lines"] = len(source.splitlines())
+    except Exception as exc:  # noqa: BLE001
+        meta["kernel_sha256"] = f"unreadable: {type(exc).__name__}: {exc}"
+    return meta
+
+
+# --------------------------------------------------------------------------- #
+# the two patch points
+# --------------------------------------------------------------------------- #
+def _install_patches(cls: Any, hc_mod: Any) -> Dict[str, Any]:
+    """Replace the method (primary) and the module-level function (redundant), independently.
+
+    "Either one failing is not fatal" is literal: each substitution is guarded on its own and the
+    report says which one took.  The method is what covers both real call sites.
+    """
+    global _ORIG_METHOD, _ORIG_HC_FUNC, _TARGET_CLS, _HC_MOD, _PATCHED, _INSTALLED
+    out: Dict[str, Any] = {"method": False, "module_func": False, "errors": {}}
+
+    _ORIG_METHOD = cls.combine
+    _TARGET_CLS = cls
+    _HC_MOD = hc_mod
+
+    def combine(self, hidden_states, block_output, injection):  # noqa: ANN001 - vendor signature
+        return _combine_impl(self, hidden_states, block_output, injection, _ORIG_METHOD)
+
+    try:
+        cls.combine = combine
+        out["method"] = cls.combine is combine
+        if out["method"]:
+            _PATCHED = True
+            _COUNTERS["patched_method"] = 1
+    except Exception as exc:  # noqa: BLE001 - a failed patch leaves the vendor method in place
+        out["errors"]["method"] = f"{type(exc).__name__}: {exc}"
+
+    try:
+        original = getattr(hc_mod, _HC_FUNCTION, None)
+        if not callable(original):
+            raise RuntimeError(f"{_HC_MODULE}.{_HC_FUNCTION} is not callable")
+        _ORIG_HC_FUNC = original
+
+        def _hc_combine_final(residual, block_output, injection, hc_count):
+            return _module_impl(residual, block_output, injection, hc_count)
+
+        setattr(hc_mod, _HC_FUNCTION, _hc_combine_final)
+        out["module_func"] = getattr(hc_mod, _HC_FUNCTION, None) is _hc_combine_final
+        if out["module_func"]:
+            _COUNTERS["patched_module_func"] = 1
+    except Exception as exc:  # noqa: BLE001
+        out["errors"]["module_func"] = f"{type(exc).__name__}: {exc}"
+
+    _INSTALLED = bool(out["method"] or out["module_func"])
+    return out
+
+
+def _module_impl(residual, block_output, injection, hc_count):
+    """Redundant entry point: one opaque op call, or the saved vendor function.
+
+    See the module docstring for the measured caveat: the registered vendor op captured the
+    original object at import, so this only covers a direct caller of the module name.
+    """
+    if not _ENABLED or _MODE_FROZEN == "vendor":
+        if _ORIG_HC_FUNC is None:  # unreachable while patched; a clear error beats a None call
+            raise RuntimeError("hc_combine: the saved vendor function was never captured")
+        return _ORIG_HC_FUNC(residual, block_output, injection, int(hc_count))
+    return torch.ops.tileinfer.hc_combine_final(
+        residual, block_output, injection, int(hc_count)
+    )
+
+
+# --------------------------------------------------------------------------- #
+# install / uninstall
+# --------------------------------------------------------------------------- #
+def install() -> Any:
+    """Patch the two points, but only after the bitwise probe passed.  Idempotent.
+
+    A **disabled** install returns a mapping with ``installed: False`` and a reason that starts
+    with "disabled by ..." -- that is what ``compat_hooks.install_bringup_hooks`` reads as
+    "deliberately off" (not as a failure), and what the self-report turns into
+    ``requested-but-not-installed`` when the env asked for it.  A **failed** install returns the
+    same shape with the probe verdict attached.
+    """
+    global _REPORT, _VENDOR_META
+    _COUNTERS["install_calls"] += 1
+    env = configure_from_env()
+    if not _ENABLED:
+        # Two different "off"s, and the report must not blur them: an operator's hard disable is
+        # a rollback, an unset switch is the default.  ``compat_hooks`` already words the first
+        # one that way; saying the same thing here keeps the direct-install path honest too.
+        reason = (
+            f"disabled by {_DISABLE_ENV}" if env.get("disabled_by")
+            else f"disabled by default: set {_ENV}=1 to opt in (mode={_MODE_FROZEN})"
+        )
+        _REPORT = {"installed": False, "reason": reason, **env}
+        logger.info("TileInfer HC.combine: %s", _REPORT["reason"])
+        return _REPORT
+    ok, why = hc_combine.available()
+    if not ok:
+        _REPORT = {"installed": False, "reason": why, **env}
+        return _REPORT
+
+    # The vendor module is imported only after the two checks above: a disabled or unsupported
+    # process must not even load vllm-ascend's qwen4 HC tree.
+    try:
+        from vllm_ascend.models.qwen4_exp import hc_fused
+        from vllm_ascend.ops.triton.qwen4_exp import hc as hc_mod
+    except Exception as exc:  # noqa: BLE001 - vllm-ascend absent or a cyclic import
+        _REPORT = {"installed": False,
+                   "reason": f"cannot import the vendor HC modules "
+                             f"({type(exc).__name__}: {exc})",
+                   **env}
+        return _REPORT
+
+    cls = getattr(hc_fused, _TARGET_CLASS, None)
+    if cls is None or not hasattr(cls, _TARGET_METHOD):
+        _REPORT = {"installed": False,
+                   "reason": f"{_TARGET_MODULE}.{_TARGET_CLASS}.{_TARGET_METHOD} not found",
+                   **env}
+        return _REPORT
+    vendor_fn = getattr(hc_mod, "combine_final", None)
+    if not callable(vendor_fn):
+        _REPORT = {"installed": False,
+                   "reason": f"{_HC_MODULE}.combine_final is not callable", **env}
+        return _REPORT
+    if _INSTALLED and cls is _TARGET_CLS:
+        return {"installed": True, "reason": "already installed", "idempotent": True,
+                "probe": hc_combine.metrics().get("probe"), **env}
+
+    try:
+        _register_ops()
+    except Exception as exc:  # noqa: BLE001
+        _REPORT = {"installed": False,
+                   "reason": f"custom op registration failed ({type(exc).__name__}: {exc})",
+                   **env}
+        return _REPORT
+
+    hc_combine.set_vendor(vendor_fn)
+    _VENDOR_META = _vendor_meta(hc_mod)
+    try:
+        probe = hc_combine.probe()
+    except Exception as exc:  # noqa: BLE001 - a broken probe must never break a start-up
+        probe = {"verdict": "deferred", "reason": f"{type(exc).__name__}: {exc}"}
+    if probe.get("verdict") == "failed":
+        _REPORT = {"installed": False, "probe": probe, "vendor": dict(_VENDOR_META),
+                   "reason": "install-time bitwise probe FAILED -> vendor (nothing is patched)",
+                   **env}
+        logger.warning("TileInfer HC.combine: %s", _REPORT["reason"])
+        return _REPORT
+
+    try:
+        patches = _install_patches(cls, hc_mod)
+    except Exception as exc:  # noqa: BLE001 - a failed patch must leave the vendor path intact
+        _REPORT = {"installed": False, "probe": probe, "vendor": dict(_VENDOR_META),
+                   "reason": f"patching raised {type(exc).__name__}: {exc}", **env}
+        return _REPORT
+
+    _REPORT = {
+        "installed": bool(patches["method"] or patches["module_func"]),
+        "reason": "ok" if (patches["method"] or patches["module_func"]) else "no patch point took",
+        "class": f"{cls.__module__}.{cls.__name__}",
+        "patches": patches,
+        "probe": probe,
+        "vendor": dict(_VENDOR_META),
+        **env,
+    }
+    if probe.get("verdict") == "deferred":
+        _REPORT["probe_note"] = ("probe deferred (no device in this process); the op body "
+                                 "re-probes on its first real call and delegates until it passes")
+    try:  # the counters must land in the metrics dump, not only in process state (P1 lesson)
+        from . import metrics as _metrics
+
+        _metrics.record_hc_combine(metrics)
+    except Exception:  # noqa: BLE001 - metrics must never break installation
+        pass
+    logger.info(
+        "TileInfer HC.combine: installed on %s.%s (method=%s, module_func=%s, probe=%s, "
+        "vendor block=%s)", cls.__module__, cls.__name__, patches["method"],
+        patches["module_func"], probe.get("verdict"), _VENDOR_META.get("block_size"),
+    )
+    return _REPORT
+
+
+def uninstall() -> bool:
+    """Restore both saved objects **and stand down** (test/rollback helper).
+
+    Standing down is part of the contract: leaving ``enabled=True`` would keep the metrics block
+    claiming ``mode=auto`` after the method had already been restored.  The counters are not
+    reset -- the history of what ran is evidence.
+    """
+    global _INSTALLED, _PATCHED, _ORIG_METHOD, _ORIG_HC_FUNC, _TARGET_CLS, _REPORT, _ENABLED
+    global _MODE, _MODE_FROZEN
+    restored = False
+    if _TARGET_CLS is not None and _ORIG_METHOD is not None:
+        if getattr(_TARGET_CLS, _TARGET_METHOD, None) is not _ORIG_METHOD:
+            setattr(_TARGET_CLS, _TARGET_METHOD, _ORIG_METHOD)
+            restored = True
+    if _HC_MOD is not None and _ORIG_HC_FUNC is not None:
+        if getattr(_HC_MOD, _HC_FUNCTION, None) is not _ORIG_HC_FUNC:
+            setattr(_HC_MOD, _HC_FUNCTION, _ORIG_HC_FUNC)
+            restored = True
+    hc_combine.configure("vendor")
+    _MODE = _MODE_FROZEN = "vendor"
+    _ENABLED = False
+    _INSTALLED = False
+    _PATCHED = False
+    _ORIG_METHOD = None
+    _ORIG_HC_FUNC = None
+    _TARGET_CLS = None
+    _REPORT = {"installed": False, "reason": "uninstalled"}
+    return restored
+
+
+# --------------------------------------------------------------------------- #
+# reporting
+# --------------------------------------------------------------------------- #
+def metrics() -> Dict[str, Any]:
+    """The operator-facing view of this bridge (``hc_combine.*`` in the metrics dump)."""
+    return {
+        "installed": _INSTALLED,
+        "mode": _MODE_FROZEN,
+        "enabled": _ENABLED,
+        "default_on": _DEFAULT_ON,
+        "install": _REPORT,
+        "vendor": dict(_VENDOR_META),
+        **hc_combine.metrics(),
+        **{k: v for k, v in _COUNTERS.items()},
+    }
+
+
+def state() -> Dict[str, Any]:
+    """What the self-report reads: did this process arm the replacement, and what did it find."""
+    reason = str(_REPORT.get("reason") or "")
+    if not reason:
+        # A process that never ran ``install()`` still has to say *why* nothing is armed: "not
+        # attempted" is indistinguishable from "someone forgot", while the disabled default is
+        # the truth for every service that did not opt in.
+        reason = (
+            f"disabled by default: set {_ENV}=1 to opt in (mode={_MODE_FROZEN})"
+            if not _ENABLED else "not attempted (mode says on, install() did not run)"
+        )
+    return {
+        "installed": _INSTALLED,
+        "reason": reason,
+        "mode": _MODE_FROZEN,
+        "env_mode": os.environ.get(_ENV, ""),
+        "default_on": _DEFAULT_ON,
+        "patched": _PATCHED,
+        "band": {"t_min": _T_MIN, "t_max": _T_MAX},
+        "probe": _REPORT.get("probe"),
+        "capture_safe": bool(hc_combine.metrics().get("capture_safe")),
+        "ours_calls": hc_combine.metrics().get("ours_calls", 0),
+        "delegated_calls": hc_combine.metrics().get("delegated_calls", 0),
+    }
+
+
+def reset_for_tests() -> None:
+    """Forget the sticky state without touching the class (the CPU unit tests rely on this)."""
+    global _MODE, _MODE_FROZEN, _ENABLED, _T_MIN, _T_MAX, _INSTALLED, _PATCHED
+    global _ORIG_METHOD, _ORIG_HC_FUNC, _TARGET_CLS, _HC_MOD, _REPORT, _VENDOR_META
+    global _BAD_MODE_LOGGED
+    _MODE = "vendor"
+    _MODE_FROZEN = "vendor"
+    _ENABLED = False
+    _T_MIN = hc_combine.DEFAULT_T_MIN
+    _T_MAX = hc_combine.T_MAX
+    _INSTALLED = False
+    _PATCHED = False
+    _ORIG_METHOD = None
+    _ORIG_HC_FUNC = None
+    _TARGET_CLS = None
+    _HC_MOD = None
+    _REPORT = {}
+    _VENDOR_META = {}
+    _BAD_MODE_LOGGED = False
+    for key in list(_COUNTERS):
+        _COUNTERS[key] = 0
+    hc_combine.reset_for_tests()

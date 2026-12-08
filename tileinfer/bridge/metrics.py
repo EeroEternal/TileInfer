@@ -69,6 +69,7 @@ class Counters:
             "moe_down": _MOE_DOWN_PROVIDER() if _MOE_DOWN_PROVIDER is not None else {},
             "moe_init": _MOE_INIT_PROVIDER() if _MOE_INIT_PROVIDER is not None else {},
             "moe_finalize": _MOE_FINALIZE_PROVIDER() if _MOE_FINALIZE_PROVIDER is not None else {},
+            "hc_combine": _HC_COMBINE_PROVIDER() if _HC_COMBINE_PROVIDER is not None else {},
         }
 
 
@@ -84,6 +85,8 @@ _MOE_DOWN_PROVIDER = None
 _MOE_INIT_PROVIDER = None
 #: Optional provider for the ``moe_finalize`` block (P4f: decode-band ``MoeFinalizeRoutingV2``).
 _MOE_FINALIZE_PROVIDER = None
+#: Optional provider for the ``hc_combine`` block (P7: final-injection write-back replacement).
+_HC_COMBINE_PROVIDER = None
 _LOCK = threading.Lock()
 _PATH: Optional[str] = None
 _DUMP_EVERY = 500
@@ -184,6 +187,12 @@ def record_moe_finalize(provider) -> None:
     """Publish the P4f view (finalize/unpermute replacement counters) in every dump."""
     global _MOE_FINALIZE_PROVIDER
     _MOE_FINALIZE_PROVIDER = provider
+
+
+def record_hc_combine(provider) -> None:
+    """Publish the P7 view (``HC.combine`` replacement counters + install verdict) in every dump."""
+    global _HC_COMBINE_PROVIDER
+    _HC_COMBINE_PROVIDER = provider
 
 
 def record_attention_backend(backend: str) -> None:

@@ -105,6 +105,26 @@ HOOKS: Dict[str, CompatHook] = {
             "original until a real capture/replay probe says the custom op is capture-safe"
         ),
     ),
+    "qwen4_hc_combine": CompatHook(
+        name="qwen4_hc_combine",
+        kind="monkeypatch",
+        target="vllm_ascend.models.qwen4_exp.hc_fused.AscendTextGatedResidual.combine",
+        installer="tileinfer.bridge.qwen4_hc_combine:install",
+        disable_env="TILEINFER_DISABLE_QWEN4_HC_COMBINE",
+        delete_when=(
+            "vllm-ascend's hc combine kernel stops launching one program per "
+            "(row, stream, 1024-wide tile)"
+        ),
+        evidence=".work/qwen4/design/P7_IMPL.md",
+        notes=(
+            "replaces the class method (which covers both hc_fused.py:96 and the MTP layer's "
+            "mtp.py:228 call) with a non-mutating torch.library custom op that runs one Triton "
+            "program per whole row (all HC streams).  Installed only after an install-time "
+            "torch.equal probe over six cases (T=1/64/3840, injection=None, fp32 injection, "
+            "strided) plus a capture/replay; a mismatch patches nothing.  Opt-in: "
+            "TILEINFER_QWEN4_HC_COMBINE=1, default off"
+        ),
+    ),
     "qwen4_moe_down": CompatHook(
         name="qwen4_moe_down",
         kind="monkeypatch",
@@ -308,6 +328,7 @@ def install_compat_hook(name: str) -> InstallResult:
 #: own ``install()`` stays fail-closed (missing vendor symbol, wrong env value -> not installed,
 #: with a reason that the self-report prints).
 BRINGUP_HOOKS: tuple[str, ...] = (
+    "qwen4_hc_combine",
     "qwen4_moe_down",
     "qwen4_moe_init",
     "qwen4_moe_finalize",

@@ -2,7 +2,8 @@
 
 The ``Capability`` values stay closed (the decision layer and its tests depend on that); the
 tenth, ``mix.hc``, is Qwen4's fused Hyper-Connection entry mix and carries both a vendor and a
-TileInfer provider (``docs/acceptance.md`` §5: a capability with only one provider and no
+TileInfer provider, and the fourteenth, ``hc.combine``, is the same model's final-injection
+write-back (P7, opt-in, bitwise) (``docs/acceptance.md`` §5: a capability with only one provider and no
 replacement is abstraction tax).  ``Mamba2Contract`` is a sub-contract selected through ``state.linear``; it is not a
 ninth capability, so adding it does not change plan routing.
 
@@ -61,6 +62,16 @@ class Capability(str, Enum):
     #: time (``moe.init``'s bitwise claim does not say anything about the vendor's fp32 addition
     #: order in ``finalize``, which is the entire risk of this one).
     MOE_FINALIZE = "moe.finalize"
+    #: Qwen4's ``HC.combine`` (P7): the *final* injection write-back
+    #: ``out = residual + injection * block_output``, one elementwise blend over the whole
+    #: ``[rows, HC*H]`` activation.  A separate capability for the same two reasons as ``HC_MIX``
+    #: -- hanging it off ``mix.hc`` would make ``--policy vendor_first`` switch the entry mix off
+    #: together with it, and would give ``mix.hc`` two competing providers -- plus one of its own:
+    #: the two operators sit at different points of a layer (``combine`` folds the *previous*
+    #: block's output in, ``mix`` produces the next one), so they must be installable, measurable
+    #: and retirable one at a time.  Its acceptance criterion is ``torch.equal``, not an ULP
+    #: bound, which is a different evidence class from ``mix.hc``'s L1/L2 gates.
+    HC_COMBINE = "hc.combine"
 
 
 #: Stable iteration order; used by the plan writer so two runs produce identical files.
@@ -78,6 +89,7 @@ CAPABILITIES: Tuple[Capability, ...] = (
     Capability.MOE_DOWN,
     Capability.MOE_INIT,
     Capability.MOE_FINALIZE,
+    Capability.HC_COMBINE,
 )
 
 #: Closed vocabulary for ``ProviderSpec.parallel``.  ``single`` means every parallel axis is

@@ -127,8 +127,40 @@ QWEN4_MOE_DOWN = ProviderSpec(
     evidence_level="cpu",
 )
 
-CANDIDATES = (MAMBA2_STATE, NEMOTRON_MOE, QWEN4_HC_MIX, QWEN4_MOE_DOWN)
+QWEN4_HC_COMBINE = ProviderSpec(
+    capability=Capability.HC_COMBINE,
+    name="tileinfer.qwen4_hc_combine",
+    impl="tileinfer.bridge.qwen4_hc_combine",
+    source="tileinfer",
+    graphable=True,
+    covers={"model_type": "qwen4_moe"},
+    measured_ratio=None,
+    evidence="p7-qwen4-hc-combine",
+    delete_when=(
+        "vllm-ascend's hc combine kernel stops launching one program per (row, stream, 1024-wide "
+        "tile)"
+    ),
+    notes=(
+        "candidate, not a default, and **off even when selected**: the Triton kernel is bitwise "
+        "equal to the vendor's (torch.equal on 31,457,280 elements, 6 cases) and takes the single "
+        "kernel from 114.1-117.9 us to 78.5-82.4 us at T=3840 (0.68-0.72x; cold-L2 0.80x), but "
+        "the service-level A/B and the independent check are still pending, so instantiating it "
+        "requires an explicit TILEINFER_QWEN4_HC_COMBINE=1.  Everything outside the kernel's own "
+        "shape gate delegates to the vendor inside the op body, and "
+        "TILEINFER_DISABLE_QWEN4_HC_COMBINE=1 never imports the vendor module at all.  Numbers "
+        "and evidence: .work/qwen4/design/P7_IMPL.md"
+    ),
+    status="candidate",
+    scope="global",
+    install="vendor_hook",
+    install_actions=(InstallAction("vendor_patch", hook="qwen4_hc_combine"),),
+    graph_safe=True,
+    parallel=("single", "tp"),
+    evidence_level="device-c1",
+)
+
+CANDIDATES = (MAMBA2_STATE, NEMOTRON_MOE, QWEN4_HC_MIX, QWEN4_MOE_DOWN, QWEN4_HC_COMBINE)
 PROVIDERS_BY_NAME = {provider.name: provider for provider in CANDIDATES}
 
-__all__ = ["MAMBA2_STATE", "NEMOTRON_MOE", "QWEN4_HC_MIX", "QWEN4_MOE_DOWN", "CANDIDATES",
-           "PROVIDERS_BY_NAME"]
+__all__ = ["MAMBA2_STATE", "NEMOTRON_MOE", "QWEN4_HC_MIX", "QWEN4_MOE_DOWN",
+           "QWEN4_HC_COMBINE", "CANDIDATES", "PROVIDERS_BY_NAME"]

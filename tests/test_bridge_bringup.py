@@ -25,6 +25,7 @@ def _clean_hooks():
 def test_every_env_gated_feature_is_in_the_bringup_pass() -> None:
     """A hook that no plan selects is dead unless the pass calls it: keep the list explicit."""
     assert set(compat_hooks.BRINGUP_HOOKS) == {
+        "qwen4_hc_combine",
         "qwen4_moe_down",
         "qwen4_moe_init",
         "qwen4_moe_finalize",
@@ -95,11 +96,13 @@ def test_the_report_is_one_line_per_process_with_every_feature(monkeypatch) -> N
     """
     monkeypatch.delenv("TILEINFER_QWEN4_MOE_DOWN", raising=False)
     rows = selfreport.log_feature_report(stream=False)
-    assert [r["feature"] for r in rows] == ["hc_mix", "gbsa_compress", "gbsa_store", "moe_down"]
+    assert [r["feature"] for r in rows] == [
+        "hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine",
+    ]
     line = selfreport.report_line(rows, pid=1234, rank=3)
     assert "\n" not in line
     assert line.startswith("[tileinfer] pid=1234 rank=3 features ")
-    for name in ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down"):
+    for name in ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine"):
         assert f"{name}=" in line, line
 
 

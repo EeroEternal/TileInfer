@@ -118,7 +118,7 @@
 "厂商原生"不是本层的来源——它是决策层可以直接选的条目（`providers/vendor.py`），
 进计划表，不进 `providers/`。
 
-**13 类能力契约（`contracts/capabilities.py`，顺序即计划文件的稳定序）**
+**14 类能力契约（`contracts/capabilities.py`，顺序即计划文件的稳定序）**
 
 | # | capability | 覆盖什么 | 厂商基线 | 自研 provider |
 |---|---|---|---|---|
@@ -135,6 +135,15 @@
 | 11 | `moe.down` | MoE 下投影 GMM（decode 8 槽） | ✔ `torch_npu.npu_grouped_matmul` | `tileinfer.qwen4_moe_down`（P3，默认关） |
 | 12 | `moe.init` | MoE 路由 permute（`MoeInitRoutingV3`，decode） | ✔ `torch_npu.npu_moe_init_routing_v2` | `tileinfer.qwen4_moe_init`（P4i，默认 `vendor`） |
 | 13 | `moe.finalize` | MoE 路由反 permute + top-k 加权和（`MoeFinalizeRoutingV2`，decode） | ✔ `torch_npu.npu_moe_token_unpermute` | `tileinfer.qwen4_moe_finalize`（P4f，默认 `vendor`） |
+| 14 | `hc.combine` | Qwen4 超连接**出口**写回 `out = residual + injection * block_output`（一个逐元素算子） | ✔ `vllm_ascend.ops.triton.qwen4_exp.hc:combine_final` | `tileinfer.qwen4_hc_combine`（P7，**默认关**，`torch.equal` 逐位） |
+
+`hc.combine` 是第 14 条，与第 10 条 `mix.hc` 同一模型、同一条超连接链路上的一对：
+`combine` 把**上一层** block 的输出按 injection 折回 residual，`mix` 产生本层的输出。分开的理由
+与 `moe.init` / `moe.finalize` 同构——两者必须独立安装、独立度量、独立回退；另外它的判据也不同：
+`mix.hc` 是 L1/L2 的 ULP 门限，`hc.combine` 是 **`torch.equal`**（厂商核只做一次 fp32→bf16 舍入，
+替换后同样一次，实测 31,457,280 个元素 0 差异）。所以它的证据等级与"差不多"无关，要么逐位要么
+不装：install 期探针不过就一个补丁都不打。它**默认关**（`TILEINFER_QWEN4_HC_COMBINE=1` 才 opt-in），
+等独立校验与服务级 A/B 之后再翻。
 
 `mix.hc` 是第 10 条，`moe.down` / `moe.init` / `moe.finalize` 是第 11、12、13 条：它既不是 `norm.rms`（那是分组 RMSNorm 本身）也不属于 `moe.routed`，
 挂在别的能力上会让同一 capability 出现两条选择（`Plan.validate` 直接拒），并让
@@ -144,7 +153,7 @@
 独立回退、独立度量（P4 的结论是 decode 的 `init` 先做、`finalize` 下一轮；两者的位级风险也
 完全不同：`init` 是纯置换，`finalize` 依赖厂商 fp32 加法序）。
 
-**能力不是算子。** 13 个 capability 是**契约粒度**，一个能力可以覆盖一组算子：`attention.linear`
+**能力不是算子。** 14 个 capability 是**契约粒度**，一个能力可以覆盖一组算子：`attention.linear`
 覆盖 GDN 的 chunk / recurrent 两条路径，底层涉及 conv / gating / kkt / wu / solve_tril /
 delta_h 一组算子（状态读写归 `state.linear`）。能力→算子的绑定分两段：`ProviderSpec.impl`
 给出实现位置（类路径或模块），`covers` 给出覆盖范围；真正写进引擎的落点由接入点决定——

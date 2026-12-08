@@ -2,8 +2,8 @@
 
 Contract under test (no service, no device, no card):
 
-* the four features are always on **one** line - the line never filters, because a missing
-  column is a bug of its own;
+* every feature is always on **one** line - the line never filters, because a missing column is
+  a bug of its own (four when this contract was written, five since P7 added ``hc_combine``);
 * the status word distinguishes ``installed`` / ``requested-but-not-installed`` /
   ``not-requested`` and carries a short reason;
 * a requested-but-not-installed feature still gets its own extra WARNING with the full reason;
@@ -20,7 +20,7 @@ import pytest
 
 from tileinfer.bridge import selfreport
 
-FEATURES = ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down")
+FEATURES = ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine")
 
 _MISSING_REASON = (
     "install() was never called in this rank: TILEINFER_QWEN4_GBSA_STORE=1, "
@@ -29,7 +29,7 @@ _MISSING_REASON = (
 
 
 def _report_rows() -> list[dict]:
-    """A four-feature report dict with exactly one requested=1 / installed=0."""
+    """A report dict with exactly one requested=1 / installed=0."""
     return [
         {"feature": "hc_mix", "env": "TILEINFER_QWEN4_HC_MIX",
          "requested": True, "installed": True, "reason": "mode=g2"},
@@ -40,16 +40,19 @@ def _report_rows() -> list[dict]:
         {"feature": "moe_down", "env": "TILEINFER_QWEN4_MOE_DOWN",
          "requested": False, "installed": False,
          "reason": "disabled by TILEINFER_QWEN4_MOE_DOWN"},
+        {"feature": "hc_combine", "env": "TILEINFER_QWEN4_HC_COMBINE",
+         "requested": False, "installed": False,
+         "reason": "disabled by default: set TILEINFER_QWEN4_HC_COMBINE=1 to opt in"},
     ]
 
 
-def test_one_line_names_all_four_features_and_flags_the_missing_one() -> None:
+def test_one_line_names_every_feature_and_flags_the_missing_one() -> None:
     line = selfreport.report_line(_report_rows(), pid=4321, rank=2)
 
     # one line, and it is the contracted line - pid and rank included
     assert "\n" not in line
     assert line.startswith("[tileinfer] pid=4321 rank=2 features ")
-    # exactly four feature columns, no filtering, each exactly once
+    # every feature column, no filtering, each exactly once
     tokens = line.split()
     assert tokens[:4] == ["[tileinfer]", "pid=4321", "rank=2", "features"]
     columns = re.findall(
@@ -62,6 +65,7 @@ def test_one_line_names_all_four_features_and_flags_the_missing_one() -> None:
     assert "gbsa_compress=installed(ok)" in line
     assert "gbsa_store=requested-but-not-installed(" in line
     assert "moe_down=not-requested(" in line
+    assert "hc_combine=not-requested(" in line
     # the missing one is identifiable even from the short form
     assert "install() was never called" in line
 
@@ -91,6 +95,8 @@ def test_rendering_before_any_install_is_stable(monkeypatch) -> None:
         "TILEINFER_QWEN4_GBSA_COMPRESS",
         "TILEINFER_QWEN4_GBSA_STORE",
         "TILEINFER_QWEN4_MOE_DOWN",
+        "TILEINFER_QWEN4_HC_COMBINE",
+        "TILEINFER_DISABLE_QWEN4_HC_COMBINE",
     ):
         monkeypatch.delenv(name, raising=False)
     for name in selfreport._RANK_ENVS:
@@ -120,7 +126,7 @@ def test_rendering_before_any_install_is_stable(monkeypatch) -> None:
 
 
 def test_a_dropped_feature_is_rendered_as_missing_not_filtered() -> None:
-    """Proof of "the absence of a column is a bug": a short dict still renders four columns."""
+    """Proof of "the absence of a column is a bug": a short dict still renders every column."""
     line = selfreport.report_line(
         [{"feature": "hc_mix", "requested": False, "installed": False, "reason": "ok"}],
         pid=1,
@@ -132,6 +138,7 @@ def test_a_dropped_feature_is_rendered_as_missing_not_filtered() -> None:
     assert "gbsa_compress=missing(no state reported)" in line
     assert "gbsa_store=missing(no state reported)" in line
     assert "moe_down=missing(no state reported)" in line
+    assert "hc_combine=missing(no state reported)" in line
 
 
 def test_rank_falls_back_to_the_environment(monkeypatch) -> None:

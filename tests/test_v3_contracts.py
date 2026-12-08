@@ -37,8 +37,11 @@ def _vendor_env() -> Environment:
     )
 
 
-def test_thirteen_capabilities_and_their_order_is_stable() -> None:
-    assert len(CAPABILITIES) == 13
+def test_fourteen_capabilities_and_their_order_is_stable() -> None:
+    # 13 -> 14 in P7: ``hc.combine`` is Qwen4's final-injection write-back.  Appending is the
+    # rule - the order is the plan file's stable order, so an insertion would renumber every
+    # capability after it.
+    assert len(CAPABILITIES) == 14
     assert CAPABILITIES[0] is Capability.ATTENTION_FULL
     assert CAPABILITIES[1] is Capability.ATTENTION_SLIDING
     assert [c.value for c in CAPABILITIES] == [
@@ -55,6 +58,7 @@ def test_thirteen_capabilities_and_their_order_is_stable() -> None:
         "moe.down",
         "moe.init",
         "moe.finalize",
+        "hc.combine",
     ]
 
 
