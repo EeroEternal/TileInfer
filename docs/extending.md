@@ -118,7 +118,27 @@
 "厂商原生"不是本层的来源——它是决策层可以直接选的条目（`providers/vendor.py`），
 进计划表，不进 `providers/`。
 
-**能力不是算子。** 9 个 capability 是**契约粒度**，一个能力可以覆盖一组算子：`attention.linear`
+**10 类能力契约（`contracts/capabilities.py`，顺序即计划文件的稳定序）**
+
+| # | capability | 覆盖什么 | 厂商基线 | 自研 provider |
+|---|---|---|---|---|
+| 1 | `attention.full` | 全注意力后端 | ✔ | — |
+| 2 | `attention.sliding` | 滑窗注意力 | ✔ | — |
+| 3 | `attention.linear` | 线性注意力（GDN） | ✔ | — |
+| 4 | `moe.routed` | 路由 + 专家 MLP | ✔ | `tileinfer.nemotron_moe`（候选） |
+| 5 | `norm.rms` | RMSNorm | ✔ | — |
+| 6 | `rotary` | 旋转位置编码 | ✔ | — |
+| 7 | `sampling.topk` | 采样 | ✔ | — |
+| 8 | `state.linear` | 线性状态读写 | ✔ | `tileinfer.mamba2_state`（候选） |
+| 9 | `quant.verify` | 量化声明核验 | ✔ | — |
+| 10 | `mix.hc` | Qwen4 超连接入口 mix（`TextGatedResidual`，一个融合算子） | ✔ `torch.ops.cann_ops_transformer.text_gated_residual` | `tileinfer.qwen4_hc_mix`（候选，性能替换） |
+
+`mix.hc` 是第 10 条：它既不是 `norm.rms`（那是分组 RMSNorm 本身）也不属于 `moe.routed`，
+挂在别的能力上会让同一 capability 出现两条选择（`Plan.validate` 直接拒），并让
+`--policy vendor_first` 顺带把那个算子一起关掉。它同时有厂商基线与自研 provider，
+按 `acceptance.md` §5 不构成"抽象税"。
+
+**能力不是算子。** 10 个 capability 是**契约粒度**，一个能力可以覆盖一组算子：`attention.linear`
 覆盖 GDN 的 chunk / recurrent 两条路径，底层涉及 conv / gating / kkt / wu / solve_tril /
 delta_h 一组算子（状态读写归 `state.linear`）。能力→算子的绑定分两段：`ProviderSpec.impl`
 给出实现位置（类路径或模块），`covers` 给出覆盖范围；真正写进引擎的落点由接入点决定——
@@ -131,8 +151,11 @@ vendor 选择下都返回厂商原路径，不做任何替换。`impl_table` 不
 未知，都必须失败而不是猜。`model_table` 已由 MuseGlimmer（模型 + parser）和 LFM3
 （模型 + `register_config`）使用，不再是空实现。
 
-当前 L4 的声明包括 LFM3 的 `tileinfer.short_conv`（模型作用域、由模型内部消费）和
-Nemotron 的两个**候选**：`tileinfer.mamba2_state`、`tileinfer.nemotron_moe`。候选可以在
+当前 L4 的声明包括 LFM3 的 `tileinfer.short_conv`（模型作用域、由模型内部消费）、
+Nemotron 的两个**候选**（`tileinfer.mamba2_state`、`tileinfer.nemotron_moe`），以及 Qwen4 的
+`tileinfer.qwen4_hc_mix`（`mix.hc`，性能替换型候选：厂商基线
+`torch.ops.cann_ops_transformer.text_gated_residual` 与自研 Triton 实现同时在场，
+关掉 `TILEINFER_DISABLE_QWEN4_HC_MIX` 或 `--policy vendor_first` 后回到厂商逐位相同路径）。候选可以在
 显式构造的 bring-up 计划里被选中并测试安装，但不会自动进入默认计划；真权重 C1/C2 通过前，
 Nemotron 的计划仍是 `servable=false`。
 

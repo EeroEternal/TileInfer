@@ -26,7 +26,14 @@ SCAN_GLOBS = (
 )
 
 #: The only layer allowed to touch the vendor platform.  ``legacy/`` is not scanned at all.
-ALLOWED_PREFIXES = ("tileinfer/bridge/",)
+#:
+#: ``tests/`` is allowed **on purpose**: this ratchet is about the *production* dependency
+#: direction (contracts, resolution, declarations and providers must stay engine-free), not
+#: about what a test may touch.  A device test that exercises a real vendor symbol - the GBSA
+#: graph test does, to prove replay follows a changed ``query_start_loc`` - is the evidence the
+#: rule exists for; forbidding it would push people to hide the import behind ``importlib``,
+#: which is exactly what makes a scan-based rule meaningless.
+ALLOWED_PREFIXES = ("tileinfer/bridge/", "tests/")
 
 #: Kept for compatibility with the old test signature; empty because the carve-out is now a
 #: directory rule, not a file allowlist.

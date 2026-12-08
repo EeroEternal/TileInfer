@@ -266,6 +266,27 @@ def apply_plan(plan: Plan, *, source: str, axes=None) -> bool:
     report = seams.install_all(plan)
     _STATUS["seams"] = report["seams"]
 
+    # Env-gated bring-up features (moe.down, gbsa compress/store) are enabled by *their own*
+    # switch, not by a plan selection: the default Qwen4 plan is all-vendor and does not even
+    # carry the impl_table access point, so before this pass existed the env var had no effect
+    # and produced no signal.  A failure here must not fail the install (the vendor path is
+    # correct); it is surfaced by the self-report directly below.
+    try:
+        from .compat_hooks import install_bringup_hooks
+
+        _STATUS["bringup"] = install_bringup_hooks()
+    except Exception as exc:  # noqa: BLE001 - a bring-up patch must not break startup
+        _STATUS["bringup"] = {"error": f"{type(exc).__name__}: {exc}"}
+
+    # One deterministic line per process, naming all four features with requested / installed /
+    # a short reason.  "Switch on, nothing installed" still gets its own WARNING.  Never raises.
+    try:
+        from .selfreport import log_feature_report
+
+        _STATUS["features"] = log_feature_report()
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must not break install
+        _STATUS["features"] = {"error": f"{type(exc).__name__}: {exc}"}
+
     # Operator installation is part of the ``impl_table`` seam and is driven by the
     # plan.  There is deliberately no global v2 operator-install call here: the v2
     # operator table is frozen and the v3 providers are installed only when selected.

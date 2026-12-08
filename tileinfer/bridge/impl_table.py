@@ -259,7 +259,12 @@ def install(plan: Any, *, allow_unservable: bool = False) -> ImplReport:
                     from .compat_hooks import install_compat_hook
 
                     result = install_compat_hook(action.hook)
-                    if result.ok and not result.get("disabled"):
+                    if result.ok and result.get("disabled"):
+                        # An explicit switch-off is not a failure.  Reporting it as one made
+                        # the rollback arm (`TILEINFER_DISABLE_*`=1) look broken in the log
+                        # while it was doing exactly what it was told.
+                        report.disabled.append(f"{name}:{action.hook}")
+                    elif result.ok:
                         report.installed.append(f"{name}:{action.hook}")
                     else:
                         report.failed[f"{name}:{action.hook}"] = result.detail or "hook failed"

@@ -17,6 +17,9 @@ class InstallResult:
     name: str
     ok: bool = True
     installed: List[str] = field(default_factory=list)
+    #: Explicitly switched off by an operator (``TILEINFER_DISABLE_*``).  Reported separately
+    #: from ``failed`` so a working rollback arm does not read as a broken one.
+    disabled: List[str] = field(default_factory=list)
     skipped: List[str] = field(default_factory=list)
     failed: Dict[str, str] = field(default_factory=dict)
     detail: str = ""
@@ -27,6 +30,7 @@ class InstallResult:
             "name": self.name,
             "ok": bool(self.ok),
             "installed": list(self.installed),
+            "disabled": list(self.disabled),
             "skipped": list(self.skipped),
             "failed": dict(self.failed),
             "detail": self.detail,
@@ -37,7 +41,8 @@ class InstallResult:
     def summary(self) -> str:
         return (
             f"{self.name}: {len(self.installed)} installed, "
-            f"{len(self.failed)} failed, {len(self.skipped)} skipped"
+            f"{len(self.disabled)} disabled, {len(self.failed)} failed, "
+            f"{len(self.skipped)} skipped"
         )
 
     # Compatibility with the dict-shaped results used before this type existed.

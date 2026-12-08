@@ -69,7 +69,66 @@ NEMOTRON_MOE = ProviderSpec(
     evidence_level="device-c3",
 )
 
-CANDIDATES = (MAMBA2_STATE, NEMOTRON_MOE)
+QWEN4_HC_MIX = ProviderSpec(
+    capability=Capability.HC_MIX,
+    name="tileinfer.qwen4_hc_mix",
+    impl="tileinfer.bridge.qwen4_hc",
+    source="tileinfer",
+    graphable=True,
+    covers={"model_type": "qwen4_moe"},
+    measured_ratio=None,
+    evidence="p1-qwen4-hc-mix",
+    delete_when=(
+        "vllm-ascend's TextGatedResidual reaches the same in-graph per-call cost at T<=8 "
+        "and T>=3840"
+    ),
+    notes=(
+        "candidate, not a default: the fused Triton kernel passes L1/L2/D and the sweep band "
+        "is T<=T_MAX or T>=T_MIN; C4 (end-to-end) is still pending.  ``TILEINFER_DISABLE_"
+        "QWEN4_HC_MIX=1`` or ``--policy vendor_first`` returns to the vendor operator, which is "
+        "the saved original method object, so the fallback is bit-identical by construction"
+    ),
+    status="candidate",
+    scope="global",
+    install="vendor_hook",
+    install_actions=(InstallAction("vendor_patch", hook="qwen4_hc_mix"),),
+    graph_safe=False,
+    parallel=("single", "tp"),
+    evidence_level="cpu",
+)
+
+QWEN4_MOE_DOWN = ProviderSpec(
+    capability=Capability.MOE_DOWN,
+    name="tileinfer.qwen4_moe_down",
+    impl="tileinfer.bridge.qwen4_moe_down",
+    source="tileinfer",
+    graphable=True,
+    covers={"model_type": "qwen4_moe"},
+    measured_ratio=None,
+    evidence="p3-qwen4-moe-down",
+    delete_when=(
+        "the vendor grouped-matmul drops its ~15.5 us decode floor at 8 grouped experts"
+    ),
+    notes=(
+        "decode band only: the Triton down GMM with in-kernel counts decode is 11.389 us/call "
+        "against 18.460 for the vendor at S=8 (same-window), and everything above the band "
+        "delegates to the vendor inside the op body.  The band itself is "
+        "``moe_down.BAND_MAIN_S`` - not restated here, so it cannot drift.  "
+        "``TILEINFER_QWEN4_MOE_DOWN=1`` enables it; without the "
+        "switch the method object is never replaced, so the fallback is bit-identical by "
+        "construction"
+    ),
+    status="candidate",
+    scope="global",
+    install="vendor_hook",
+    install_actions=(InstallAction("vendor_patch", hook="qwen4_moe_down"),),
+    graph_safe=True,
+    parallel=("single", "tp"),
+    evidence_level="cpu",
+)
+
+CANDIDATES = (MAMBA2_STATE, NEMOTRON_MOE, QWEN4_HC_MIX, QWEN4_MOE_DOWN)
 PROVIDERS_BY_NAME = {provider.name: provider for provider in CANDIDATES}
 
-__all__ = ["MAMBA2_STATE", "NEMOTRON_MOE", "CANDIDATES", "PROVIDERS_BY_NAME"]
+__all__ = ["MAMBA2_STATE", "NEMOTRON_MOE", "QWEN4_HC_MIX", "QWEN4_MOE_DOWN", "CANDIDATES",
+           "PROVIDERS_BY_NAME"]

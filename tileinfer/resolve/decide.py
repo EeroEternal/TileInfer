@@ -22,7 +22,7 @@ A capability neither side supplies becomes a required gap.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ..contracts.capabilities import Capability, parallel_supports
 from ..contracts.gaps import Gap, GapReport
@@ -114,8 +114,13 @@ def _covers(provider, manifest: ModelManifest) -> bool:
     """
     if provider is None:
         return True
+    return _covers_mapping(provider.covers, manifest)
+
+
+def _covers_mapping(covers: Mapping[str, Any], manifest: ModelManifest) -> bool:
+    """``_covers`` on a raw mapping (so vendor exceptions can be matched without a spec)."""
     facts = _manifest_facts(manifest)
-    for key, wanted in provider.covers.items():
+    for key, wanted in covers.items():
         actual = facts.get(key, _MISSING)
         if actual is _MISSING or actual is None:
             return False
@@ -165,6 +170,26 @@ def _parallel_ok(provider, env: Environment) -> bool:
     return parallel_supports(provider.parallel, env.parallel_axes())
 
 
+def vendor_covers(capability: Capability, manifest: ModelManifest) -> bool:
+    """Whether the vendor baseline actually implements ``capability`` for this manifest.
+
+    ``vendor_provider(capability) is not None`` only means *advertised*.  Some vendor entries
+    advertise a capability whose model-specific variant they do not implement - ``fused_moe``
+    advertises ``moe.routed`` but has no non-gated relu2 expert MLP, so Nemotron's MoE is not
+    covered.  Those exceptions are declared on the vendor spec itself
+    (``ProviderSpec.does_not_cover``) so the decision reads data instead of guessing from a
+    provider name or a policy string.  Fail-closed: a manifest fact that cannot be read counts
+    as *not* covered only when the exception asks for it (``_covers`` returns False).
+    """
+    vendor = vendor_provider(capability)
+    if vendor is None:
+        return False
+    for exception in vendor.does_not_cover:
+        if _covers_mapping(exception, manifest):
+            return False
+    return True
+
+
 def _select(
     manifest: ModelManifest,
     env: Environment,
@@ -187,10 +212,17 @@ def _select(
             ours = None
         order = ("vendor", "tileinfer") if policy == "vendor_first" else ("tileinfer", "vendor")
 
-        if allow_candidates:
+        # ``vendor_first`` means "the vendor path" only where the vendor really implements the
+        # capability; where it does not (Nemotron's non-gated MoE) a candidate may still take
+        # over, which is the entire point of an explicit bring-up.
+        vendor_is_usable = vendor_covers(capability, manifest)
+        if allow_candidates and (policy != "vendor_first" or not vendor_is_usable):
             # A candidate with a model-type cover replaces the vendor even when the vendor
             # advertises the capability: the vendor's generic MoE does not cover Nemotron's
             # non-gated relu2 expert MLP.  This is bring-up only and still writes a required gap.
+            # ``vendor_first`` still wins *where the vendor covers the capability*: that policy
+            # promises the vendor path, and it is the arm every A/B (and every rollback) needs
+            # to be one flag away.
             overrides = [
                 provider
                 for provider in _candidates(capability, manifest)
@@ -205,8 +237,17 @@ def _select(
                         provider=candidate.name,
                         impl=candidate.impl,
                         reason=(
-                            f"explicit candidate bring-up; {candidate.name} covers "
-                            f"model_type={manifest.model_type}, the vendor does not"
+                            f"explicit candidate bring-up; {candidate.name} targets "
+                            f"model_type={manifest.model_type}"
+                            + (
+                                ""
+                                if vendor is None
+                                else "; the vendor advertises this capability but does not "
+                                "implement this model's variant"
+                                if not vendor_is_usable
+                                else "; the vendor also covers this capability, so this "
+                                "selection is the bring-up arm only"
+                            )
                         ),
                         source="tileinfer",
                         graphable=candidate.graphable,
@@ -217,8 +258,17 @@ def _select(
                         capability=capability.value,
                         required=True,
                         reason=(
-                            "candidate overrides the vendor for this model type; "
-                            f"target real-weight C1/C2 pending for {candidate.name}"
+                            "explicit candidate bring-up overrides the vendor selection for "
+                            f"this model type; target real-weight C1/C2 pending for "
+                            f"{candidate.name}"
+                            + (
+                                ""
+                                if vendor is None
+                                else " (the vendor covers this capability; this is the "
+                                "bring-up arm only)"
+                                if vendor_is_usable
+                                else " (the vendor does not cover this model's variant)"
+                            )
                         ),
                         candidates=[provider.name for provider in overrides],
                     )

@@ -64,10 +64,20 @@ class Counters:
             "attention_backend": self.attention_backend,
             "errors": self.errors,
             "uptime_s": round(time.time() - self.started_at, 3),
+            "hc_mix": _HC_MIX_PROVIDER() if _HC_MIX_PROVIDER is not None else {},
+            "gbsa": _GBSA_PROVIDER() if _GBSA_PROVIDER is not None else {},
+            "moe_down": _MOE_DOWN_PROVIDER() if _MOE_DOWN_PROVIDER is not None else {},
         }
 
 
 COUNTERS = Counters()
+#: Optional provider for the ``hc_mix`` block (set by the Qwen4 bridge).  Kept as a callable so
+#: the snapshot always reflects the live bridge state instead of a copy that can go stale.
+_HC_MIX_PROVIDER = None
+#: Optional provider for the ``gbsa`` block (P2: compress / store replacement counters).
+_GBSA_PROVIDER = None
+#: Optional provider for the ``moe_down`` block (P3: decode-band down GMM replacement).
+_MOE_DOWN_PROVIDER = None
 _LOCK = threading.Lock()
 _PATH: Optional[str] = None
 _DUMP_EVERY = 500
@@ -138,6 +148,24 @@ def _install_hooks() -> None:
         signal.signal(signal.SIGUSR1, _on_usr1)
     except Exception:
         pass
+
+
+def record_hc_mix(provider) -> None:
+    """Publish the Qwen4 ``HC.mix`` view (mode / probe_status / counters) in every dump."""
+    global _HC_MIX_PROVIDER
+    _HC_MIX_PROVIDER = provider
+
+
+def record_gbsa(provider) -> None:
+    """Publish the P2 GBSA view (compress/store replacement counters) in every dump."""
+    global _GBSA_PROVIDER
+    _GBSA_PROVIDER = provider
+
+
+def record_moe_down(provider) -> None:
+    """Publish the P3 view (down-GMM replacement counters) in every dump."""
+    global _MOE_DOWN_PROVIDER
+    _MOE_DOWN_PROVIDER = provider
 
 
 def record_attention_backend(backend: str) -> None:

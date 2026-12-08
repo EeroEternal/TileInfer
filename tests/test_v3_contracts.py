@@ -37,8 +37,8 @@ def _vendor_env() -> Environment:
     )
 
 
-def test_nine_capabilities_and_their_order_is_stable() -> None:
-    assert len(CAPABILITIES) == 9
+def test_eleven_capabilities_and_their_order_is_stable() -> None:
+    assert len(CAPABILITIES) == 11
     assert CAPABILITIES[0] is Capability.ATTENTION_FULL
     assert CAPABILITIES[1] is Capability.ATTENTION_SLIDING
     assert [c.value for c in CAPABILITIES] == [
@@ -51,6 +51,8 @@ def test_nine_capabilities_and_their_order_is_stable() -> None:
         "sampling.topk",
         "state.linear",
         "quant.verify",
+        "mix.hc",
+        "moe.down",
     ]
 
 

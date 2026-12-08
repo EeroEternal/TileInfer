@@ -4,9 +4,9 @@ Numbers below are *model facts* from the checkpoint's ``config.json`` (40 layers
 linear-attention + 10 full-attention, 16 Q / 2 KV heads at head_dim 256, 256 experts top-8,
 GDN 16 K / 32 V heads at 128/128, conv width 4, bf16, no quantization).  Qwen4 adds the
 Hyper-Connection entry mix (``hc_count=4`` residual streams, ``hc_lowrank=256``) on top of the
-Qwen3.6 skeleton; that mixer is **not** a declared capability yet - the fused kernel that will
-provide it is being validated in isolation first, so the plan deliberately keeps the vendor
-implementation for every capability it selects.
+Qwen3.6 skeleton; it is declared as ``mix.hc`` with both a vendor baseline and a TileInfer
+candidate (``tileinfer.providers.candidates.QWEN4_HC_MIX``), so ``vendor_first`` and
+``TILEINFER_DISABLE_QWEN4_HC_MIX`` both return to the vendor operator bit for bit.
 
 The model implementation itself is the vendor's (``vllm_ascend/models/qwen4_exp``), so
 ``model_impl``/``config_impl`` stay empty: TileInfer decides, it does not re-implement the
@@ -76,6 +76,7 @@ QWEN4 = ModelManifest(
             Capability.SAMPLING_TOPK,
             Capability.STATE_LINEAR,
             Capability.QUANT_VERIFY,
+            Capability.HC_MIX,
         )
     ),
     benchmark={

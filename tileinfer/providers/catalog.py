@@ -37,6 +37,31 @@ ROUTE_O_PROVIDERS: Dict[str, ProviderSpec] = {
         graph_safe=True,
         evidence_level="device-c3",
     ),
+    "tileinfer.qwen4_gbsa": ProviderSpec(
+        capability=Capability.ATTENTION_FULL,
+        name="tileinfer.qwen4_gbsa",
+        impl="tileinfer.bridge.qwen4_gbsa:install",
+        source="tileinfer",
+        graphable=True,
+        covers={
+            "model_type": "qwen4",
+        },
+        parallel=("single",),
+        measured_ratio=None,
+        evidence=".work/qwen4/design/P2_IMPL.md#37;P2_graph_qsl.json (replay follows a rewritten qsl)",
+        delete_when="vllm-ascend stops launching the QSA compress kernel on a row-sized grid",
+        notes=(
+            "GBSA items 2+3: compressed-grid G2 compress (grid rows -> ceil(rows/ratio)+num_reqs, "
+            "vendor body verbatim) and the 4->2 store merge; fused-only gate, default off, "
+            "env TILEINFER_QWEN4_GBSA_COMPRESS / _STORE"
+        ),
+        status="candidate",
+        scope="model",
+        install="model_impl",
+        install_actions=(InstallAction("model_call"),),
+        graph_safe=True,
+        evidence_level="device-c3",
+    ),
 }
 
 __all__ = ["ROUTE_O_PROVIDERS"]

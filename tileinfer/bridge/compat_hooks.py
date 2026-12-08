@@ -88,6 +88,66 @@ HOOKS: Dict[str, CompatHook] = {
         delete_when="Ascend shared-expert path accepts up_proj/down_proj without gate_up_proj",
         evidence="docs/notes/m5-nemotron-mamba2-ops.md",
     ),
+    "qwen4_hc_mix": CompatHook(
+        name="qwen4_hc_mix",
+        kind="monkeypatch",
+        target="vllm_ascend.models.qwen4_exp.hc_fused.AscendTextGatedResidual.mix",
+        installer="tileinfer.bridge.qwen4_hc:install",
+        disable_env="TILEINFER_DISABLE_QWEN4_HC_MIX",
+        delete_when=(
+            "vllm-ascend's TextGatedResidual reaches the same in-graph per-call cost at the "
+            "same shapes"
+        ),
+        evidence=".work/qwen4/design/raw/P1_ulp_l1.json",
+        notes=(
+            "replaces the method with an opaque torch.library custom op so dynamo does not "
+            "trace into the Triton launcher; capture-time dispatch falls back to the saved "
+            "original until a real capture/replay probe says the custom op is capture-safe"
+        ),
+    ),
+    "qwen4_moe_down": CompatHook(
+        name="qwen4_moe_down",
+        kind="monkeypatch",
+        target="vllm_ascend.ops.fused_moe.routed_experts:"
+               "AscendUnquantizedFusedMoEMethod.apply_gmm2",
+        installer="tileinfer.bridge.qwen4_moe_down:install",
+        disable_env="TILEINFER_DISABLE_QWEN4_MOE_DOWN",
+        delete_when=(
+            "the vendor grouped-matmul drops its decode floor for 8 active experts"
+        ),
+        evidence=".work/qwen4/design/P3_IMPL.md",
+        notes=(
+            "replaces one statement (the down GMM) in the vendor method with a non-mutating "
+            "torch.library custom op; the band is a static S <= moe_down.BAND_MAIN_S and "
+            "everything outside it delegates to the vendor inside the op body"
+        ),
+    ),
+    "qwen4_gbsa_compress": CompatHook(
+        name="qwen4_gbsa_compress",
+        kind="monkeypatch",
+        target="vllm_ascend.models.qwen4_exp.qsa:<compress launcher>",
+        installer="tileinfer.bridge.qwen4_gbsa:install",
+        disable_env="TILEINFER_DISABLE_QWEN4_GBSA",
+        delete_when=(
+            "the vendor compress kernel stops launching one program per row"
+        ),
+        evidence=".work/qwen4/design/P2_IMPL.md",
+        notes=(
+            "items 2+3: a compressed-grid G2 compress (grid rows -> ceil(rows/ratio)+num_reqs, "
+            "vendor body verbatim).  Without this hook the module has no caller at all; the "
+            "catalog entry is a model_call action that impl_table skips by design"
+        ),
+    ),
+    "qwen4_gbsa_store": CompatHook(
+        name="qwen4_gbsa_store",
+        kind="monkeypatch",
+        target="vllm_ascend.models.qwen4_exp.qsa:<two store kernels>",
+        installer="tileinfer.bridge.qwen4_gbsa:install_store",
+        disable_env="TILEINFER_DISABLE_QWEN4_GBSA",
+        delete_when="the vendor emits the store pair as one launch",
+        evidence=".work/qwen4/design/P2_IMPL.md",
+        notes="merges each 4->2 store pair into one launch",
+    ),
     "muse_v_contiguous": CompatHook(
         name="muse_v_contiguous",
         kind="model_side_numeric_fix",
@@ -193,14 +253,71 @@ def install_compat_hook(name: str) -> InstallResult:
     return result
 
 
+#: Features enabled by their own environment switch rather than by a plan selection.
+#:
+#: Why this list exists: a plan only carries selections for the capabilities a manifest
+#: *requires*, and the default Qwen4 plan is all-vendor (``impl_table`` is not even an access
+#: point).  An env switch like ``TILEINFER_QWEN4_MOE_DOWN=1`` therefore had no install path at
+#: all in a normal service run - the operator set the flag, nothing happened, the service came
+#: up healthy and nobody could tell.  These three hooks are bring-up patches: their enablement
+#: *is* the env var, so they are installed by a bring-up pass regardless of the plan, and their
+#: own ``install()`` stays fail-closed (missing vendor symbol, wrong env value -> not installed,
+#: with a reason that the self-report prints).
+BRINGUP_HOOKS: tuple[str, ...] = (
+    "qwen4_moe_down",
+    "qwen4_gbsa_compress",
+    "qwen4_gbsa_store",
+)
+
+
+def install_bringup_hooks() -> Dict[str, Dict[str, Any]]:
+    """Install the env-gated bring-up hooks.  Returns ``{hook: {ok, installed, reason}}``.
+
+    Never raises and never fails the plan install: these are off-by-default optimisations, so
+    a hook that could not be installed must leave the vendor path running.  The self-report
+    (``tileinfer.bridge.selfreport``) turns "env asked for it but it is not installed" into a
+    WARNING, which is the signal this pass exists to provide.
+    """
+    report: Dict[str, Dict[str, Any]] = {}
+    for name in BRINGUP_HOOKS:
+        try:
+            result = install_compat_hook(name)
+        except Exception as exc:  # noqa: BLE001 - the pass itself must not break startup
+            report[name] = {"ok": False, "installed": False,
+                            "reason": f"{type(exc).__name__}: {exc}"}
+            continue
+        extra = dict(getattr(result, "extra", {}) or {})
+        inner = extra.get("result") if isinstance(extra.get("result"), Mapping) else None
+        reason = str(
+            (inner or {}).get("reason") or getattr(result, "detail", "") or ""
+        )
+        # A hook installer that returns a mapping speaks for itself (``install()`` in the
+        # qwen4 modules reports ``{"installed": False, "reason": "disabled by ..."}``); a bare
+        # bool/None installer is judged by ``InstallResult``.  Getting this backwards would
+        # report a disabled feature as installed - the same class of lie as the missing caller.
+        if inner is not None and "installed" in inner:
+            installed = bool(inner["installed"])
+        else:
+            installed = bool(getattr(result, "installed", None)) and not extra.get("disabled")
+        report[name] = {
+            "ok": bool(getattr(result, "ok", False)),
+            "installed": installed,
+            "disabled": bool(extra.get("disabled")) or "disabled by" in reason,
+            "reason": reason,
+        }
+    return report
+
+
 def reset_compat_hooks() -> None:
     """Test helper: forget which hooks ran in this process."""
     _INSTALLED.clear()
 
 
 __all__ = [
+    "BRINGUP_HOOKS",
     "CompatHook",
     "HOOKS",
+    "install_bringup_hooks",
     "install_compat_hook",
     "list_compat_hooks",
     "reset_compat_hooks",

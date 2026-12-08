@@ -68,6 +68,11 @@ VENDOR_PROVIDERS: Dict[Capability, ProviderSpec] = {
         measured_ratio=1.0,
         evidence="baseline",
         delete_when="never - this is the baseline",
+        # vLLM/vllm-ascend's fused_moe handles gated experts only; Nemotron's relu2/no-mul
+        # expert MLP is served by the OOT adapter, so for that model type the vendor does not
+        # cover the capability and ``--policy vendor_first --allow-candidates`` must still be
+        # able to select the candidate (tests/test_nemotron_offline.py::test_candidate_bringup_...).
+        does_not_cover=({"model_type": "nemotron_h"},),
     ),
     Capability.NORM_RMS: ProviderSpec(
         capability=Capability.NORM_RMS,
@@ -112,6 +117,21 @@ VENDOR_PROVIDERS: Dict[Capability, ProviderSpec] = {
         covers={"mixer": "gdn"},
         measured_ratio=1.0,
         evidence="baseline",
+        delete_when="never - this is the baseline",
+    ),
+    Capability.HC_MIX: ProviderSpec(
+        capability=Capability.HC_MIX,
+        name="vllm_ascend.text_gated_residual",
+        impl="torch.ops.cann_ops_transformer.text_gated_residual",
+        source="vendor",
+        graphable=True,
+        graph_safe=True,
+        parallel=_VENDOR_PARALLEL,
+        measured_ratio=1.0,
+        evidence=(
+            "baseline: 51 captured decode graphs / 12,500 decode hits / 0 fallbacks prove the "
+            "operator is inside ACLGraph (design vllm034_task1.md §7)"
+        ),
         delete_when="never - this is the baseline",
     ),
     Capability.QUANT_VERIFY: ProviderSpec(

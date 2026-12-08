@@ -1,7 +1,9 @@
-"""The eight top-level capability contracts, plus the Mamba2 sub-contract.
+"""The ten top-level capability contracts, plus the Mamba2 sub-contract.
 
-The eight ``Capability`` values stay closed (the decision layer and its tests depend on
-that).  ``Mamba2Contract`` is a sub-contract selected through ``state.linear``; it is not a
+The ``Capability`` values stay closed (the decision layer and its tests depend on that); the
+tenth, ``mix.hc``, is Qwen4's fused Hyper-Connection entry mix and carries both a vendor and a
+TileInfer provider (``docs/acceptance.md`` §5: a capability with only one provider and no
+replacement is abstraction tax).  ``Mamba2Contract`` is a sub-contract selected through ``state.linear``; it is not a
 ninth capability, so adding it does not change plan routing.
 
 Why protocols and not base classes
@@ -34,6 +36,16 @@ class Capability(str, Enum):
     SAMPLING_TOPK = "sampling.topk"
     STATE_LINEAR = "state.linear"
     QUANT_VERIFY = "quant.verify"
+    #: Qwen4's Hyper-Connection entry mix, a single fused op (not a norm: ``norm.rms`` owns the
+    #: grouped RMSNorm itself).  Added as a tenth capability because hanging the provider off a
+    #: capability it does not implement would create a second selection for that capability and
+    #: make ``--policy vendor_first`` switch an unrelated operator off with it.
+    HC_MIX = "mix.hc"
+    #: Qwen4's MoE **down** projection at decode, replaced per call (P3).  A separate capability
+    #: for the same reason as ``HC_MIX``: hanging it off ``moe.routed`` would make
+    #: ``--policy vendor_first`` switch the whole routed-MoE path off with it, and would give
+    #: ``moe.routed`` two competing providers.
+    MOE_DOWN = "moe.down"
 
 
 #: Stable iteration order; used by the plan writer so two runs produce identical files.
@@ -47,6 +59,8 @@ CAPABILITIES: Tuple[Capability, ...] = (
     Capability.SAMPLING_TOPK,
     Capability.STATE_LINEAR,
     Capability.QUANT_VERIFY,
+    Capability.HC_MIX,
+    Capability.MOE_DOWN,
 )
 
 #: Closed vocabulary for ``ProviderSpec.parallel``.  ``single`` means every parallel axis is
@@ -236,6 +250,13 @@ class ProviderSpec:
     source: str  # vendor | tileinfer | vendored | reference
     graphable: bool
     covers: Mapping[str, Any] = field(default_factory=dict)
+    #: Facts under which this provider is known **not** to implement the capability, even
+    #: though it advertises it.  Only the vendor baseline uses this (a replacement expresses
+    #: its scope positively through ``covers``): ``vllm_ascend.fused_moe`` advertises
+    #: ``moe.routed`` but has no non-gated relu2 expert MLP, so for a ``nemotron_h`` manifest
+    #: the vendor does not actually cover the capability and a candidate may take its place
+    #: even under ``--policy vendor_first``.  Empty means "covers everything it advertises".
+    does_not_cover: Tuple[Mapping[str, Any], ...] = ()
     parallel: Tuple[str, ...] = ("single",)
     #: Deterministic tie-break when several global defaults for the same capability match.
     #: Higher wins; equal priorities fall back to the provider name.  Disjoint ``covers``

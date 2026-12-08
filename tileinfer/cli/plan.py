@@ -32,7 +32,16 @@ def build(args: argparse.Namespace) -> int:
         dp_size=args.dp,
         pp_size=args.pp,
     )
-    plan, report = decide(manifest, env, policy=args.policy)
+    allow_candidates = bool(getattr(args, "allow_candidates", False))
+    plan, report = decide(
+        manifest, env, policy=args.policy, allow_candidates=allow_candidates
+    )
+    if allow_candidates:
+        # A bring-up plan is marked as such, and it stays ``servable=false``: the flag only
+        # puts declared candidates into the plan so ``impl_table`` can install them for the
+        # C1/C2 window.  It is not a way to promote a candidate (``acceptance.md`` §5).
+        plan.instrumentation["bringup"] = True
+        plan.instrumentation["allow_candidates"] = True
 
     plan.write(args.out)
     gaps_path = args.gaps or (os.path.splitext(args.out)[0] + ".gaps.json")
@@ -86,6 +95,14 @@ def main(argv: Optional[list] = None) -> int:
     p_build.add_argument("--gaps", default=None, help="gap report JSON (default: <out>.gaps.json)")
     p_build.add_argument("--manifest-id", default=None, help="override the declaration lookup key")
     p_build.add_argument("--policy", default="tileinfer_first", choices=POLICIES)
+    p_build.add_argument(
+        "--allow-candidates",
+        action="store_true",
+        help=(
+            "explicit bring-up: select declared candidates (plan stays servable=false and "
+            "records instrumentation.bringup=true)"
+        ),
+    )
     for axis, flag in (("tp", "--tp"), ("ep", "--ep"), ("dp", "--dp"), ("pp", "--pp")):
         p_build.add_argument(
             flag,
