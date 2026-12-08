@@ -19,17 +19,33 @@ The combine kernel already holds every one of those values in registers.  This m
 
 Ownership and lifetime
 ----------------------
-The buffer is allocated **once** by :func:`_ensure` and never freed while the process lives.  It
-is not a per-call allocation: a per-call buffer would be a fresh 240 KB allocator round trip, and
--- much worse -- a capture would freeze an address the next call could free.  Two rules keep the
-address stable:
+The channel is **keyed by device**: ``dict[torch.device, _Slot]``, and each slot owns its own
+``rstd`` buffer, device stamp and stamp-protocol state (sequence, geometry, writer).  This is not
+optional bookkeeping.  A tensor-parallel worker can have its static channel built on one device
+while its real ``residual`` lives on another: ``install()`` runs before the worker sets its
+device, so ``torch.npu.current_device()`` may still answer ``npu:0`` when this rank will use
+``npu:1``.  A single global buffer would then reject every write for the rest of the process
+(``P7S2_VERIFY.md`` §5.4: TP1 had ``fused_grow_refused == writes attempted``, 16480/16480), and
+the fuse would silently serve only rank 0.  Keying by device makes "a buffer already exists on a
+*different* device" a non-event instead of a permanent refusal.
+
+Each slot's buffer is allocated **once** by :func:`_ensure` and never freed while the process
+lives.  It is not a per-call allocation: a per-call buffer would be a fresh 240 KB allocator
+round trip, and -- much worse -- a capture would freeze an address the next call could free.  Two
+rules keep every address stable:
 
 * never allocate inside a captured region (``capturing=True`` -> refuse, miss, fall back to
   computing ``rstd`` in ``mix``).  Allocating there would put an allocator call inside the graph.
-* never grow once a capture has been seen (``_CAPTURE_SEEN``).  A graph captured earlier holds
-  the *old* address; growing would free it under the graph's feet.  After the first capture a
-  shape bigger than the buffer is a ``fused_misses_shape`` miss, never a reallocation.
+* never grow a slot, and never add a slot, once a capture has been seen (``_CAPTURE_SEEN``) while
+  any buffer exists.  A graph captured earlier holds a *specific* address; growing or adding one
+  after the capture would either free it under the graph's feet or hand a captured kernel a second
+  address.  After the first capture a shape bigger than the slot's buffer, or a device with no
+  slot, is a ``fused_grow_refused`` + miss, never a reallocation.  (A capture taken while *no*
+  buffer existed froze no address -- its kernel was compiled with ``WRITE_STATS=False`` -- so a
+  later cold start is still allowed; that is the pre-existing behaviour, kept.)
 
+:func:`prewarm` therefore allocates one slot for **every NPU visible to the process**, not only
+for the current one, so the device the rank actually uses already has its slot before any capture.
 The default ``T_MAX`` is 16384 tokens (256 KiB at ``HC=4``), i.e. 4x the measured 4K prefill, so
 growing is a cold-start event at worst.
 
@@ -52,8 +68,9 @@ never an exception and never a silent wrong answer.  Both paths are always compi
 counter that moves is ``fused_hits`` vs ``fused_misses_stale`` / ``fused_misses_shape``.
 
 The device-side stamp is the *truth* the host shadow is checked against: combine stores ``seq``
-into ``_STAMP`` from inside the kernel, and ``TILEINFER_QWEN4_HC_COMBINE_FUSE_STRICT=1`` makes
-every consume read it back (``.item()``, i.e. a sync) and fall back on a mismatch.  Strict mode
+into the slot's ``stamp`` from inside the kernel, and
+``TILEINFER_QWEN4_HC_COMBINE_FUSE_STRICT=1`` makes every consume read it back (``.item()``, i.e. a
+sync) and fall back on a mismatch.  Strict mode
 exists for validation runs and tests -- it is off by default because a per-layer sync would cost
 more than the 51 us it protects.  With strict mode off the host shadow is authoritative, and the
 argument that graph replay stays correct is the data dependency above: the residual handle ``x``
@@ -69,7 +86,7 @@ from __future__ import annotations
 
 import logging
 import weakref
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -88,6 +105,9 @@ __all__ = [
     "try_consume",
     "peek",
     "prewarm",
+    "buffer",
+    "stamp",
+    "devices",
     "metrics",
     "reset_for_tests",
 ]
@@ -106,19 +126,40 @@ _T_MAX: Optional[int] = None
 _STRICT = False
 _GROW_AFTER_CAPTURE = False
 
-_DEVICE: Optional[torch.device] = None
-_HC: Optional[int] = None
-_RSTD: Optional[torch.Tensor] = None
-_STAMP: Optional[torch.Tensor] = None
-_T_ALLOC = 0
 
-#: Monotonic writer sequence.  ``_WRITTEN_SEQ`` only moves on :func:`commit`, so a begin() that
-#: never reached the launch cannot make the channel look fresh.
-_SEQ = 0
-_WRITTEN_SEQ = 0
-_CONSUMED_SEQ = 0
-_GEO: Optional[Tuple[int, int, float]] = None
-_WRITER: Optional[weakref.ref] = None
+class _Slot:
+    """One device's static ``rstd`` buffer, device stamp and stamp-protocol state.
+
+    The channel is ``dict[torch.device, _Slot]``.  Keeping the sequence / geometry / writer in
+    the slot (instead of module globals) is what makes two devices independent: a write on one
+    device can never make another device's channel look fresh, and the consume slice is always
+    this slot's own buffer at offset 0.
+    """
+
+    __slots__ = ("device", "rstd", "stamp", "t_alloc", "hc", "seq", "written_seq",
+                 "consumed_seq", "geo", "writer")
+
+    def __init__(self, device: torch.device, rstd: torch.Tensor, stamp: torch.Tensor,
+                 t_alloc: int, hc: int) -> None:
+        self.device = device
+        self.rstd = rstd
+        self.stamp = stamp
+        self.t_alloc = int(t_alloc)
+        self.hc = int(hc)
+        #: This device's monotonic writer sequence.  Moves only on :func:`commit`.
+        self.seq = 0
+        self.written_seq = 0
+        self.consumed_seq = 0
+        self.geo: Optional[Tuple[int, int, float]] = None
+        self.writer: Optional[weakref.ref] = None
+
+
+#: The per-device channel: one slot per ``torch.device`` that has been prewarmed / used.
+_CHANNELS: Dict[torch.device, _Slot] = {}
+#: Most recently touched device (reporting only; the protocol always looks up ``x.device``).
+_LAST_DEVICE: Optional[torch.device] = None
+#: Any capture, on any device.  Once set, a slot may not grow and a new device may not appear
+#: while a buffer exists (see the module docstring).
 _CAPTURE_SEEN = False
 _WARNED_ALLOC = False
 
@@ -130,12 +171,14 @@ _COUNTERS: Dict[str, int] = {
     #: mixes that found a write they could not trust (consumed already / other geometry /
     #: other tensor / device stamp mismatch): they computed ``rstd`` themselves
     "fused_misses_stale": 0,
-    #: mixes that found no usable buffer at all (never armed, T out of range, wrong device,
-    #: allocation refused inside a capture)
+    #: mixes that found no usable buffer at all (never armed, T out of range, no slot on this
+    #: device, allocation refused inside a capture)
     "fused_misses_shape": 0,
     "fused_unarmed": 0,
     "fused_aborts": 0,
     "fused_allocations": 0,
+    #: an allocation was needed (new device or bigger shape) but was refused: inside a capture,
+    #: or after a capture while some slot already exists
     "fused_grow_refused": 0,
     "fused_strict_checks": 0,
     "fused_strict_mismatches": 0,
@@ -212,36 +255,36 @@ def _resolve_device(device: Any) -> torch.device:
     return dev
 
 
-def _ensure(device: torch.device, rows: int, hc: int, capturing: bool) -> Optional[torch.Tensor]:
-    """The ``[T_ALLOC, hc]`` fp32 buffer for ``(device, hc)``; ``None`` means "do not write".
+def _ensure(device: torch.device, rows: int, hc: int, capturing: bool) -> Optional[_Slot]:
+    """The slot for ``device`` with room for ``rows`` rows of ``hc``; ``None`` means "do not write".
 
-    Allocates only on a cold start or a *pre-capture* growth.  See the module docstring for why
-    neither of those may happen inside a capture or after the first capture.
+    Allocates only on a device's cold start or a *pre-capture* growth of that device's slot.
+    A buffer on a **different** device is not a conflict any more -- that was the TP=1 bug: the
+    install-time prewarm landed on ``npu:0`` while the rank's residual lived on ``npu:1``, and the
+    old single-buffer guard turned "different device" into a permanent refusal.
     """
-    global _RSTD, _STAMP, _DEVICE, _HC, _T_ALLOC, _CAPTURE_SEEN, _WARNED_ALLOC
+    global _CAPTURE_SEEN, _LAST_DEVICE, _WARNED_ALLOC
 
     dev = _resolve_device(device)
     if capturing:
         _CAPTURE_SEEN = True
-    fits = (
-        _RSTD is not None
-        and _DEVICE == dev
-        and _HC == int(hc)
-        and _T_ALLOC >= int(rows)
-    )
-    if fits:
-        return _RSTD
+    slot = _CHANNELS.get(dev)
+    if slot is not None and slot.hc == int(hc) and slot.t_alloc >= int(rows):
+        _LAST_DEVICE = dev
+        return slot
     if capturing:
         _COUNTERS["fused_grow_refused"] += 1
         return None
-    if _RSTD is not None and (_CAPTURE_SEEN or _DEVICE != dev) and not _GROW_AFTER_CAPTURE:
-        # A captured graph holds the old address: reallocating here would free it under the
-        # graph.  A missing fuse on an unexpected shape is cheap; a dangling pointer is not.
+    if _CAPTURE_SEEN and _CHANNELS and not _GROW_AFTER_CAPTURE:
+        # A captured graph holds a specific address: growing a slot, or adding a slot on a
+        # device that was not seen at capture time, is refused.  A missing fuse on an unexpected
+        # device/shape is cheap; a dangling or second address is not.
         _COUNTERS["fused_grow_refused"] += 1
         return None
-    want = max(int(rows), int(_T_MAX or DEFAULT_T_MAX), int(_T_ALLOC))
-    if _RSTD is not None and _HC == int(hc) and _DEVICE == dev:
-        want = max(want, min(_T_ALLOC * 2, 1 << 20))
+    want = max(int(rows), int(_T_MAX or DEFAULT_T_MAX),
+               slot.t_alloc if slot is not None else 0)
+    if slot is not None and slot.hc == int(hc):
+        want = max(want, min(slot.t_alloc * 2, 1 << 20))
     try:
         rstd = torch.empty((int(want), int(hc)), dtype=torch.float32, device=dev)
         stamp = torch.zeros((1,), dtype=torch.int32, device=dev)
@@ -249,43 +292,68 @@ def _ensure(device: torch.device, rows: int, hc: int, capturing: bool) -> Option
         if not _WARNED_ALLOC:
             _WARNED_ALLOC = True
             logger.warning("TileInfer HC.combine fuse: cannot allocate the rstd channel "
-                           "(%s: %s); every layer will compute rstd itself",
-                           type(exc).__name__, exc)
+                           "on %s (%s: %s); that device will compute rstd itself",
+                           dev, type(exc).__name__, exc)
         _COUNTERS["fused_grow_refused"] += 1
         return None
-    _RSTD, _STAMP, _DEVICE, _HC, _T_ALLOC = rstd, stamp, dev, int(hc), int(want)
+    slot = _Slot(dev, rstd, stamp, want, int(hc))
+    _CHANNELS[dev] = slot
+    _LAST_DEVICE = dev
     _COUNTERS["fused_allocations"] += 1
-    return _RSTD
+    return slot
 
 
 def prewarm(device: Any = None, hc: int = DEFAULT_HC) -> bool:
-    """Allocate the static buffer now (``install()``), so the first real call is not a cold miss.
+    """Allocate the static slot now (``install()``), so the first real call is not a cold miss.
+
+    With ``device=None`` this covers **every NPU visible to the process**, not just the current
+    one.  The current-device guess is not authoritative: in a TP worker ``install()`` can run
+    before the worker's device is set, so both ranks saw ``npu:0`` at prewarm while rank 1's
+    residual lived on ``npu:1`` (``P7S2_VERIFY.md`` §5.4).  Prewarming the visible set puts the
+    buffer on the device the rank will actually use before any capture can see it.
 
     Best-effort and never fatal: a process with no device yet simply allocates on its first
-    combine instead.  Returns whether a buffer exists afterwards.
+    combine instead.  Returns whether at least one buffer exists afterwards.
     """
-    if device is None:
+    if device is not None:
+        targets: List[Any] = [device]
+    else:
         try:
             import torch_npu  # noqa: F401
-
-            device = torch.device("npu", int(torch.npu.current_device()))
         except Exception:  # noqa: BLE001 - no device in this process (API server, CPU box)
             return False
-    try:
-        return _ensure(device, 1, int(hc), False) is not None
-    except Exception:  # noqa: BLE001 - prewarming is an optimisation, not a contract
-        return False
+        targets = []
+        try:
+            targets.append(torch.device("npu", int(torch.npu.current_device())))
+        except Exception:  # noqa: BLE001 - keep going; device_count may still work
+            pass
+        try:
+            for index in range(int(torch.npu.device_count())):
+                targets.append(torch.device("npu", index))
+        except Exception:  # noqa: BLE001
+            pass
+    ok = False
+    seen = set()
+    for target in targets:
+        try:
+            dev = _resolve_device(target)
+        except Exception:  # noqa: BLE001
+            continue
+        if dev in seen:
+            continue
+        seen.add(dev)
+        try:
+            ok = (_ensure(target, 1, int(hc), False) is not None) or ok
+        except Exception:  # noqa: BLE001 - prewarming is an optimisation, not a contract
+            continue
+    return ok
 
 
 def _reset_channel_state(keep_counters: bool = True) -> None:
-    """Forget the buffer and the sequence (tests, and a device/hc change with no capture yet)."""
-    global _RSTD, _STAMP, _DEVICE, _HC, _T_ALLOC, _SEQ, _WRITTEN_SEQ, _CONSUMED_SEQ
-    global _GEO, _WRITER, _CAPTURE_SEEN
-    _RSTD = _STAMP = _DEVICE = _HC = None
-    _T_ALLOC = 0
-    _SEQ = _WRITTEN_SEQ = _CONSUMED_SEQ = 0
-    _GEO = None
-    _WRITER = None
+    """Forget every device's buffer and sequence (tests; a full disarm)."""
+    global _LAST_DEVICE, _CAPTURE_SEEN
+    _CHANNELS.clear()
+    _LAST_DEVICE = None
     _CAPTURE_SEEN = False
     if not keep_counters:
         for key in list(_COUNTERS):
@@ -303,7 +371,6 @@ def begin(plan: Dict[str, Any], device: Any, eps: float,
     a delegated call never writes the channel.  Returns ``None`` for every reason not to write;
     no reason is ever an error.
     """
-    global _SEQ
     if not _ARMED:
         return None
     try:
@@ -317,34 +384,42 @@ def begin(plan: Dict[str, Any], device: Any, eps: float,
     if not (eps > 0.0) or eps != eps:  # NaN / -1 sentinel: the module's eps was unreadable
         _COUNTERS["fused_eps_missing"] += 1
         return None
-    buf = _ensure(device, rows, hc, bool(capturing))
-    if buf is None:
+    slot = _ensure(device, rows, hc, bool(capturing))
+    if slot is None:
         _COUNTERS["fused_misses_shape"] += 1
         return None
-    _SEQ += 1
+    slot.seq += 1
     return {
         "rows": rows,
         "hc": hc,
         "gd": gd,
         "eps": float(eps),
-        "seq": int(_SEQ),
-        "rstd": buf[:rows],
-        "stamp": _STAMP,
+        "seq": int(slot.seq),
+        "rstd": slot.rstd[:rows],
+        "stamp": slot.stamp,
         "capturing": bool(capturing),
+        # Which device's slot this reservation belongs to.  ``commit`` must use *this* slot, not
+        # "the last one touched": with one slot per device a concurrent/other-device write is a
+        # normal event, and confusing the two would publish one device's seq on another.
+        "_slot": slot,
     }
 
 
 def commit(info: Optional[Dict[str, Any]], out: torch.Tensor) -> None:
-    """The launch happened: this ``seq`` is now the channel's content, keyed by ``out``."""
-    global _WRITTEN_SEQ, _WRITER, _GEO, _CONSUMED_SEQ
+    """The launch happened: this ``seq`` is now this device's channel content, keyed by ``out``."""
     if not info:
         return
-    _WRITTEN_SEQ = int(info["seq"])
-    _WRITER = weakref.ref(out)
-    _GEO = (int(info["hc"]), int(info["gd"]), float(info["eps"]))
+    slot = info.get("_slot")
+    if slot is None:  # pragma: no cover - every begin() since the device keying sets it
+        slot = _CHANNELS.get(_resolve_device(out.device))
+    if slot is None:  # pragma: no cover - a reservation without a slot is not a writer
+        return
+    slot.written_seq = int(info["seq"])
+    slot.writer = weakref.ref(out)
+    slot.geo = (int(info["hc"]), int(info["gd"]), float(info["eps"]))
     _COUNTERS["fused_writes"] += 1
-    if _WRITTEN_SEQ <= _CONSUMED_SEQ:      # cannot happen; keeps the invariant explicit
-        _CONSUMED_SEQ = _WRITTEN_SEQ - 1
+    if slot.written_seq <= slot.consumed_seq:   # cannot happen; keeps the invariant explicit
+        slot.consumed_seq = slot.written_seq - 1
 
 
 def abort(info: Optional[Dict[str, Any]]) -> None:
@@ -370,35 +445,42 @@ def _shape(reason: str) -> Tuple[None, str]:
 def try_consume(x: torch.Tensor, rows: int, hc: int, gd: int,
                 eps: float) -> Tuple[Optional[torch.Tensor], str]:
     """``(rstd[T, hc] fp32 or None, reason)``.  ``None`` means "compute it in ``mix``"."""
-    global _CONSUMED_SEQ
     if not _ARMED:
         _COUNTERS["fused_unarmed"] += 1
         return None, "unarmed"
-    if _WRITTEN_SEQ <= _CONSUMED_SEQ:
-        return _stale("consumed" if _WRITTEN_SEQ else "never_written")
-    if _RSTD is None:
+    # The protocol is keyed on the device the consumer's tensor lives on, which is by
+    # construction the device of the combine that produced it.  A device that never had a slot
+    # has never been written, so it is "never_written", not a read of some other device's buffer.
+    slot = _CHANNELS.get(_resolve_device(x.device))
+    written = slot.written_seq if slot is not None else 0
+    consumed = slot.consumed_seq if slot is not None else 0
+    if written <= consumed:
+        return _stale("consumed" if written else "never_written")
+    if slot is None:  # unreachable while written > 0, kept explicit
         return _shape("no_buffer")
-    if _GEO != (int(hc), int(gd), float(eps)):
+    if slot.geo != (int(hc), int(gd), float(eps)):
         return _stale("geometry")
-    writer = _WRITER() if _WRITER is not None else None
+    writer = slot.writer() if slot.writer is not None else None
     if writer is not x:
         return _stale("not_the_writer_output")
     t = int(rows)
-    if t <= 0 or t > _T_ALLOC or _RSTD.shape[1] != int(hc) or _RSTD.device != x.device:
+    if t <= 0 or t > slot.t_alloc or slot.rstd.shape[1] != int(hc) or slot.rstd.device != x.device:
         return _shape("shape")
-    buf = _RSTD[:t]
+    # The writer's view is always this slot's prefix, at offset 0: one combine writes rows
+    # [0:T] and the next overwrites them.  Never a slice from another layer's offset.
+    buf = slot.rstd[:t]
     if not buf.is_contiguous():
         return _shape("not_contiguous")
     if _STRICT:
         _COUNTERS["fused_strict_checks"] += 1
         try:
-            got = int(_STAMP[0].item())
+            got = int(slot.stamp[0].item())
         except Exception:  # noqa: BLE001 - a failed read is a mismatch, not a crash
             got = -1
-        if got != _WRITTEN_SEQ:
+        if got != slot.written_seq:
             _COUNTERS["fused_strict_mismatches"] += 1
-            return _stale(f"device_stamp({got}!={_WRITTEN_SEQ})")
-    _CONSUMED_SEQ = _WRITTEN_SEQ
+            return _stale(f"device_stamp({got}!={slot.written_seq})")
+    slot.consumed_seq = slot.written_seq
     _COUNTERS["fused_hits"] += 1
     return buf, "hit"
 
@@ -406,37 +488,66 @@ def try_consume(x: torch.Tensor, rows: int, hc: int, gd: int,
 # --------------------------------------------------------------------------- #
 # reporting
 # --------------------------------------------------------------------------- #
-def peek() -> Dict[str, Any]:
-    """The channel's state without touching counters (tests and metrics)."""
+def _slot_for(device: Any = None) -> Optional[_Slot]:
+    """The slot for ``device`` (default: the most recently touched one)."""
+    dev = _resolve_device(device) if device is not None else _LAST_DEVICE
+    return _CHANNELS.get(dev) if dev is not None else None
+
+
+def buffer(device: Any = None) -> Optional[torch.Tensor]:
+    """The raw ``[t_alloc, hc]`` buffer for ``device`` (tests/diagnostics only)."""
+    slot = _slot_for(device)
+    return slot.rstd if slot is not None else None
+
+
+def stamp(device: Any = None) -> Optional[torch.Tensor]:
+    """The device-side ``[1]`` int32 stamp for ``device`` (tests/strict mode only)."""
+    slot = _slot_for(device)
+    return slot.stamp if slot is not None else None
+
+
+def devices() -> List[torch.device]:
+    """Every device that currently owns a slot, in allocation order (diagnostics)."""
+    return list(_CHANNELS)
+
+
+def peek(device: Any = None) -> Dict[str, Any]:
+    """The channel's state for one device, without touching counters (tests and metrics)."""
+    slot = _slot_for(device)
     return {
         "armed": _ARMED,
         "reason": _REASON,
         "strict": _STRICT,
-        "t_alloc": _T_ALLOC,
+        "t_alloc": slot.t_alloc if slot is not None else 0,
         "t_max": _T_MAX,
-        "hc": _HC,
-        "device": str(_DEVICE) if _DEVICE is not None else "",
-        "seq": _SEQ,
-        "written_seq": _WRITTEN_SEQ,
-        "consumed_seq": _CONSUMED_SEQ,
-        "geometry": list(_GEO) if _GEO is not None else [],
+        "hc": slot.hc if slot is not None else None,
+        "device": str(slot.device) if slot is not None else "",
+        "seq": slot.seq if slot is not None else 0,
+        "written_seq": slot.written_seq if slot is not None else 0,
+        "consumed_seq": slot.consumed_seq if slot is not None else 0,
+        "geometry": list(slot.geo) if slot is not None and slot.geo is not None else [],
         "capture_seen": _CAPTURE_SEEN,
-        "writer_alive": bool(_WRITER is not None and _WRITER() is not None),
+        "writer_alive": bool(slot is not None and slot.writer is not None
+                             and slot.writer() is not None),
+        "devices": [str(dev) for dev in _CHANNELS],
     }
 
 
 def metrics() -> Dict[str, Any]:
+    slot = _slot_for()
     return {
         "fuse_armed": _ARMED,
         "fuse_reason": _REASON,
         "fuse_strict": _STRICT,
         "fuse_t_max": _T_MAX,
-        "fuse_t_alloc": _T_ALLOC,
-        "fuse_device": str(_DEVICE) if _DEVICE is not None else "",
+        "fuse_t_alloc": slot.t_alloc if slot is not None else 0,
+        "fuse_device": str(slot.device) if slot is not None else "",
+        "fuse_devices": len(_CHANNELS),
+        "fuse_device_list": [str(dev) for dev in _CHANNELS],
         "fuse_capture_seen": _CAPTURE_SEEN,
-        "fuse_seq": _SEQ,
-        "fuse_written_seq": _WRITTEN_SEQ,
-        "fuse_consumed_seq": _CONSUMED_SEQ,
+        "fuse_seq": slot.seq if slot is not None else 0,
+        "fuse_written_seq": slot.written_seq if slot is not None else 0,
+        "fuse_consumed_seq": slot.consumed_seq if slot is not None else 0,
         **{k: v for k, v in _COUNTERS.items()},
     }
 
@@ -453,3 +564,29 @@ def reset_for_tests(clear_buffer: bool = True) -> None:
     if clear_buffer:
         _reset_channel_state(keep_counters=False)
     _COUNTERS["fused_resets"] += 1
+
+
+#: Pre-device-keying module globals, kept as a read-only view of the most recently touched slot so
+#: existing diagnostics/scripts do not break.  New code must use :func:`buffer` / :func:`stamp` /
+#: :func:`peek`, which take the device explicitly -- with more than one slot the "last one" is
+#: ambiguous by construction.
+_LEGACY_VIEW = {
+    "_RSTD": "rstd",
+    "_STAMP": "stamp",
+    "_DEVICE": "device",
+    "_HC": "hc",
+    "_T_ALLOC": "t_alloc",
+    "_SEQ": "seq",
+    "_WRITTEN_SEQ": "written_seq",
+    "_CONSUMED_SEQ": "consumed_seq",
+    "_GEO": "geo",
+    "_WRITER": "writer",
+}
+
+
+def __getattr__(name: str) -> Any:
+    attr = _LEGACY_VIEW.get(name)
+    if attr is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    slot = _slot_for()
+    return getattr(slot, attr) if slot is not None else None

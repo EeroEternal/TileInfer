@@ -76,7 +76,7 @@ def _write_channel(rows: int = T, hc: int = HC, gd: int = GD, eps: float = EPS,
     info = channel.begin(_plan(rows, hc, gd), torch.device(device), eps, capturing)
     if info is None:
         return None, None
-    out = torch.zeros((rows, hc * gd), dtype=torch.bfloat16)
+    out = torch.zeros((rows, hc * gd), dtype=torch.bfloat16, device=device)
     channel.commit(info, out)
     return info, out
 
@@ -355,7 +355,7 @@ def test_strict_mode_catches_a_device_stamp_that_does_not_match(monkeypatch) -> 
     channel.commit(info, out)
     buf = kernel.stats_channel() or channel
     # Poke the *device* stamp behind the host's back: exactly what a stale graph would do.
-    channel._STAMP[0] = int(info["seq"]) + 41
+    channel.stamp(torch.device("cpu"))[0] = int(info["seq"]) + 41
     rstd, why = channel.try_consume(out, T, HC, GD, EPS)
     assert rstd is None and why.startswith("device_stamp(")
     assert channel.metrics()["fused_strict_mismatches"] == 1
@@ -368,7 +368,7 @@ def test_strict_mode_passes_when_the_device_stamp_matches() -> None:
     info = channel.begin(_plan(), torch.device("cpu"), EPS, False)
     out = torch.zeros((T, HC * GD), dtype=torch.bfloat16)
     channel.commit(info, out)
-    channel._STAMP[0] = int(info["seq"])          # what the kernel would have stored
+    channel.stamp(torch.device("cpu"))[0] = int(info["seq"])   # what the kernel would store
     rstd, why = channel.try_consume(out, T, HC, GD, EPS)
     assert why == "hit" and rstd is not None
     assert channel.metrics()["fused_strict_mismatches"] == 0
@@ -419,6 +419,79 @@ def test_an_unreadable_eps_publishes_nothing(bad_eps) -> None:
     channel.arm(t_max=channel.DEFAULT_T_MAX)
     assert channel.begin(_plan(), torch.device("cpu"), bad_eps, False) is None
     assert channel.metrics()["fused_eps_missing"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# device keying: the TP=1 bug (a buffer on another device is not a refusal)
+# --------------------------------------------------------------------------- #
+# Two distinct ``torch.device`` keys without a second physical card: CPU and the meta
+# backend both support ``empty``/``zeros``/``slice``/``is_contiguous``, so ``_ensure``
+# really allocates a separate buffer for each -- and ``try_consume`` really keys on
+# ``x.device``.  The two-card test that reproduces TP=2 lives in the device suite.
+_DEV_A = torch.device("cpu")
+_DEV_B = torch.device("meta")
+
+
+def test_the_channel_is_keyed_by_device_not_by_the_prewarm_guess() -> None:
+    # The exact TP1 shape from P7S2_VERIFY §5.4: install() prewarms device A (npu:0) but the
+    # rank's residual lives on device B (npu:1).  A single global buffer rejected B forever.
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    assert channel.prewarm(device=_DEV_A) is True
+    assert channel.buffer(_DEV_A) is not None and channel.buffer(_DEV_B) is None
+    info = channel.begin(_plan(rows=8), _DEV_B, EPS, False)
+    assert info is not None, "a buffer on another device must not be a permanent refusal"
+    assert channel.metrics()["fused_grow_refused"] == 0, "the correct device was refused"
+    out = torch.zeros((8, HC * GD), dtype=torch.bfloat16, device=_DEV_B)
+    channel.commit(info, out)
+    rstd, why = channel.try_consume(out, 8, HC, GD, EPS)
+    assert why == "hit" and rstd is not None and rstd.device.type == "meta"
+    # ... and the same device's second write fits the same slot and hits again.
+    info2 = channel.begin(_plan(rows=8), _DEV_B, EPS, False)
+    assert info2 is not None and info2["seq"] == info["seq"] + 1
+    out2 = torch.zeros((8, HC * GD), dtype=torch.bfloat16, device=_DEV_B)
+    channel.commit(info2, out2)
+    assert channel.try_consume(out2, 8, HC, GD, EPS)[1] == "hit"
+    # One allocation per device, one independent sequence per device.
+    assert channel.metrics()["fused_allocations"] == 2
+    assert channel.metrics()["fuse_devices"] == 2
+    assert set(map(str, channel.devices())) == {"cpu", "meta"}
+    assert channel.buffer(_DEV_A) is not channel.buffer(_DEV_B)
+    assert channel.peek(_DEV_A)["written_seq"] == 0
+    assert channel.peek(_DEV_B)["written_seq"] == 2
+
+
+def test_a_device_that_first_appears_after_a_capture_is_refused_and_counted() -> None:
+    # Rule kept: once an address has been captured, a device that was not seen at capture time
+    # gets no buffer.  It is a counted refusal (fallback), not a silent allocation.
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    assert channel.prewarm(device=_DEV_A) is True
+    assert channel.begin(_plan(rows=4), _DEV_A, EPS, capturing=True) is not None
+    assert channel.peek(_DEV_A)["capture_seen"] is True
+    before = channel.metrics()["fused_grow_refused"]
+    assert channel.begin(_plan(rows=4), _DEV_B, EPS, False) is None
+    assert channel.metrics()["fused_grow_refused"] == before + 1
+    assert [str(dev) for dev in channel.devices()] == ["cpu"]
+    assert channel.metrics()["fused_allocations"] == 1
+
+
+def test_the_consumer_gets_the_writers_prefix_not_a_later_offset() -> None:
+    # The channel has exactly one live write per device and the writer's view is its slot's
+    # prefix.  Poison rows [T:] so an implementation that served ``buffer[T:2T]`` (a per-device
+    # offset bug) cannot pass.  The marker values are read back through ``try_consume``.
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    rows = 4
+    info = channel.begin(_plan(rows=rows), _DEV_A, EPS, False)
+    assert info is not None
+    out = torch.zeros((rows, HC * GD), dtype=torch.bfloat16, device=_DEV_A)
+    channel.commit(info, out)
+    buf = channel.buffer(_DEV_A)
+    marker = (torch.arange(rows * HC, dtype=torch.float32).reshape(rows, HC) + 1.0)
+    buf[:rows] = marker
+    buf[rows:2 * rows] = -1.0
+    rstd, why = channel.try_consume(out, rows, HC, GD, EPS)
+    assert why == "hit"
+    assert torch.equal(rstd, marker), "the consumed view must be rows [0:T] of this write"
+    assert not torch.equal(rstd, buf[rows:2 * rows]), "a non-zero offset must never be served"
 
 
 # --------------------------------------------------------------------------- #

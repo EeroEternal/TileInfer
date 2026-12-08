@@ -67,11 +67,11 @@ def _vendor_combine():
     return _hc_combine_final
 
 
-def _inputs(rows: int = T):
-    gen = torch.Generator().manual_seed(20261208)
-    res = torch.randn((rows, D), dtype=torch.bfloat16, generator=gen).to(DEV)
-    blk = torch.randn((rows, H), dtype=torch.bfloat16, generator=gen).to(DEV)
-    inj = torch.randn((rows, HC), dtype=torch.bfloat16, generator=gen).to(DEV)
+def _inputs(rows: int = T, seed: int = 20261208, device: str = DEV):
+    gen = torch.Generator().manual_seed(seed)
+    res = torch.randn((rows, D), dtype=torch.bfloat16, generator=gen).to(device)
+    blk = torch.randn((rows, H), dtype=torch.bfloat16, generator=gen).to(device)
+    inj = torch.randn((rows, HC), dtype=torch.bfloat16, generator=gen).to(device)
     return res, blk, inj
 
 
@@ -105,7 +105,10 @@ def _fused_combine(res, blk, inj, eps: float = EPS):
     rows = int(res.shape[0])
     info = channel.begin(_plan(rows), res.device, eps, False)
     assert info is not None, "the channel refused a prefill write before any capture"
-    out = kernel.launch(res, blk, inj, dict(_plan(rows), stats=info))
+    # A kernel launch belongs to the current device; set it to the tensors' device so a
+    # cross-device test is real TP semantics rather than a pointer mix.
+    with torch.npu.device(str(res.device)):
+        out = kernel.launch(res, blk, inj, dict(_plan(rows), stats=info))
     channel.commit(info, out)
     return out, info
 
@@ -121,7 +124,7 @@ def test_the_fused_combine_is_bitwise_equal_to_the_vendor() -> None:
     torch.npu.synchronize()
     assert torch.equal(ref, out), "the sum must not perturb the write-back"
     # ... and the device stamp really landed (this is what strict mode reads):
-    assert int(channel._STAMP[0].item()) == int(info["seq"])
+    assert int(channel.stamp(res.device)[0].item()) == int(info["seq"])
     assert channel.metrics()["fused_writes"] == 1
 
 
@@ -136,15 +139,18 @@ def test_noinjection_is_bitwise_too() -> None:
 # --------------------------------------------------------------------------- #
 # the channel's rstd is bitwise equal to the real stats kernel's
 # --------------------------------------------------------------------------- #
-def _stats_rstd(x: torch.Tensor, bt_s: int = 8) -> torch.Tensor:
+def _stats_rstd(x: torch.Tensor, bt_s: int = 8, device: str = DEV) -> torch.Tensor:
     rows = int(x.shape[0])
-    rstd = torch.zeros((rows, HC), dtype=torch.float32, device=DEV)
-    mix_kernel._hc_stats_kernel[(triton_cdiv(rows, bt_s),)](
-        x, torch.zeros((D,), dtype=torch.float32, device=DEV), x, rstd, x, rows,
-        HAS_GATE=False, HAS_INJ=False, BT_S=bt_s, EPS=EPS,
-        D_CONST=D, H_CONST=H, HC_CONST=HC,
-    )
-    torch.npu.synchronize()
+    rstd = torch.zeros((rows, HC), dtype=torch.float32, device=device)
+    # A Triton launch runs on the *current* device: set it explicitly so a two-card test is
+    # real TP semantics, not a cross-device pointer mix.
+    with torch.npu.device(device):
+        mix_kernel._hc_stats_kernel[(triton_cdiv(rows, bt_s),)](
+            x, torch.zeros((D,), dtype=torch.float32, device=device), x, rstd, x, rows,
+            HAS_GATE=False, HAS_INJ=False, BT_S=bt_s, EPS=EPS,
+            D_CONST=D, H_CONST=H, HC_CONST=HC,
+        )
+        torch.npu.synchronize()
     return rstd
 
 
@@ -159,7 +165,11 @@ def test_the_channel_rstd_is_bitwise_equal_to_the_stats_kernel() -> None:
     res, blk, inj = _inputs()
     out, _ = _fused_combine(res, blk, inj)
     ref = _stats_rstd(out, bt_s=8)
-    got = channel._RSTD[:T]
+    # Read the channel through the **real consumer path**, not ``_RSTD[:T]``: a slice/offset bug
+    # in ``try_consume`` is invisible to a test that reads the buffer itself.
+    got, why = channel.try_consume(out, T, HC, GD, EPS)
+    assert why == "hit" and got is not None
+    assert tuple(got.shape) == (T, HC)
     assert torch.equal(ref, got), "the [HC, 2048] tile's tl.sum must equal the [8, 2048] tile's"
     # counterexample: a comparison that survives one ULP is not a bitwise comparison
     one_ulp = torch.nextafter(got, torch.full_like(got, float("inf")))
@@ -178,7 +188,9 @@ def test_a_one_ulp_channel_value_reaches_the_mix_output() -> None:
     gamma = torch.randn((D,), dtype=torch.float32).to(DEV) * 0.1
     gate = torch.randn((HC, D), dtype=torch.bfloat16).to(DEV) * 0.1
     narrow = True
-    good = channel._RSTD[:T].clone()
+    good, why = channel.try_consume(out, T, HC, GD, EPS)
+    assert why == "hit" and good is not None
+    good = good.clone()
     one_ulp = torch.nextafter(good, torch.full_like(good, float("inf")))
     mix_good, _ = mix_kernel.hc_mix(out, down, up, gamma, EPS, gate, narrow=narrow, rstd=good)
     mix_bad, _ = mix_kernel.hc_mix(out, down, up, gamma, EPS, gate, narrow=narrow, rstd=one_ulp)
@@ -208,8 +220,10 @@ def test_a_channel_served_mix_is_bitwise_equal_to_the_two_pass_mix() -> None:
     before = mix_kernel.metrics()
     ref_mixed, ref_inj = mix_kernel.hc_mix(out, down, up, gamma, EPS, gate, narrow=narrow)
     after_ref = mix_kernel.metrics()
+    got_rstd, why = channel.try_consume(out, T, HC, GD, EPS)
+    assert why == "hit" and got_rstd is not None
     got_mixed, got_inj = mix_kernel.hc_mix(out, down, up, gamma, EPS, gate, narrow=narrow,
-                                           rstd=channel._RSTD[:T])
+                                           rstd=got_rstd)
     after_got = mix_kernel.metrics()
     torch.npu.synchronize()
     assert torch.equal(ref_mixed, got_mixed)
@@ -238,6 +252,100 @@ def test_ku8_gate_shape_still_runs_the_stats_kernel() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# device keying on two real cards: the TP=1 regression and two independent buffers
+# --------------------------------------------------------------------------- #
+def _two_devices():
+    if int(torch.npu.device_count()) < 2:
+        pytest.skip("two NPUs are needed for the per-device channel test")
+    return torch.device("npu", 0), torch.device("npu", 1)
+
+
+def test_prewarm_builds_one_slot_per_visible_device() -> None:
+    dev0, dev1 = _two_devices()
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    assert channel.prewarm() is True, "prewarm must not depend on the current-device guess"
+    buf0, buf1 = channel.buffer(dev0), channel.buffer(dev1)
+    assert buf0 is not None and buf1 is not None
+    assert buf0.device == dev0 and buf1.device == dev1
+    assert buf0.data_ptr() != buf1.data_ptr(), "each device owns its own buffer"
+    assert channel.metrics()["fuse_devices"] >= 2
+    assert set(channel.metrics()["fuse_device_list"]) >= {str(dev0), str(dev1)}
+
+
+def test_a_first_write_on_the_device_the_prewarm_guess_missed_is_accepted() -> None:
+    # The TP1 shape of P7S2_VERIFY §5.4: prewarm built npu:0, the residual lives on npu:1.
+    # Before the fix this was refused forever (fused_grow_refused == attempts).
+    dev0, dev1 = _two_devices()
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    assert channel.prewarm(device=dev0) is True
+    assert channel.buffer(dev1) is None
+    res, blk, inj = _inputs(device=str(dev1))
+    info = channel.begin(_plan(T), dev1, EPS, False)
+    assert info is not None, "the first write on the real device must not be refused"
+    assert channel.metrics()["fused_grow_refused"] == 0
+    with torch.npu.device(str(dev1)):
+        out = kernel.launch(res, blk, inj, dict(_plan(T), stats=info))
+    channel.commit(info, out)
+    rstd, why = channel.try_consume(out, T, HC, GD, EPS)
+    torch.npu.synchronize()
+    assert why == "hit" and rstd is not None and rstd.device == dev1
+    # ... and that device's second write reuses the slot and hits again (it is live, not one-shot)
+    info2 = channel.begin(_plan(T), dev1, EPS, False)
+    assert info2 is not None
+    with torch.npu.device(str(dev1)):
+        out2 = kernel.launch(res, blk, inj, dict(_plan(T), stats=info2))
+    channel.commit(info2, out2)
+    assert channel.try_consume(out2, T, HC, GD, EPS)[1] == "hit"
+    # the prewarmed device was not disturbed
+    assert channel.peek(dev0)["written_seq"] == 0
+    assert channel.peek(dev1)["written_seq"] == 2
+    assert channel.metrics()["fused_writes"] == 2
+    assert channel.metrics()["fused_grow_refused"] == 0
+
+
+def test_two_devices_keep_independent_rstd_and_each_consumes_its_own() -> None:
+    # A "one big buffer, slice per device" fix would pass a one-device test and fail this one.
+    dev0, dev1 = _two_devices()
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    assert channel.prewarm() is True
+    res0, blk0, inj0 = _inputs(seed=11, device=str(dev0))
+    res1, blk1, inj1 = _inputs(seed=22, device=str(dev1))
+    out0, _ = _fused_combine(res0, blk0, inj0)
+    out1, _ = _fused_combine(res1, blk1, inj1)
+    ref0 = _stats_rstd(out0, device=str(dev0))
+    ref1 = _stats_rstd(out1, device=str(dev1))
+    got0, why0 = channel.try_consume(out0, T, HC, GD, EPS)
+    got1, why1 = channel.try_consume(out1, T, HC, GD, EPS)
+    torch.npu.synchronize()
+    assert why0 == "hit" and why1 == "hit"
+    assert torch.equal(got0, ref0)
+    assert torch.equal(got1, ref1)
+    assert not torch.equal(got0.cpu(), got1.cpu()), (
+        "the two devices must not share one rstd region")
+
+
+def test_the_consumed_rstd_belongs_to_the_second_write_not_the_first() -> None:
+    # Two layers, only the second is consumed.  Rows [T:2T] are poisoned, so a fix that slices
+    # from a non-zero offset (or a shared multi-device buffer) cannot pass by accident.
+    dev0, _ = _two_devices()
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    assert channel.prewarm() is True
+    res1, blk1, inj1 = _inputs(seed=31, device=str(dev0))
+    out1, _ = _fused_combine(res1, blk1, inj1)
+    first = channel.buffer(dev0)[:T].clone()
+    tail = min(T, channel.buffer(dev0).shape[0] - T)
+    channel.buffer(dev0)[T:T + tail] = 12345.0
+    res2, blk2, inj2 = _inputs(seed=32, device=str(dev0))
+    out2, _ = _fused_combine(res2, blk2, inj2)
+    got, why = channel.try_consume(out2, T, HC, GD, EPS)
+    torch.npu.synchronize()
+    assert why == "hit" and got is not None
+    assert torch.equal(got, _stats_rstd(out2, device=str(dev0)))
+    assert not torch.equal(got, first), "a stale previous layer's rstd must never be served"
+    assert not torch.equal(got, channel.buffer(dev0)[T:T + tail])
+
+
+# --------------------------------------------------------------------------- #
 # graph: capture + replay x2, bitwise
 # --------------------------------------------------------------------------- #
 def test_capture_and_two_replays_are_bitwise_and_keep_the_stamp() -> None:
@@ -247,7 +355,7 @@ def test_capture_and_two_replays_are_bitwise_and_keep_the_stamp() -> None:
     _fused_combine(res, blk, inj)
     torch.npu.synchronize()
     eager_out, eager_info = _fused_combine(res, blk, inj)
-    eager_rstd = channel._RSTD[:T].clone()
+    eager_rstd = channel.buffer(res.device)[:T].clone()
     torch.npu.synchronize()
 
     holder = {}
@@ -276,8 +384,9 @@ def test_capture_and_two_replays_are_bitwise_and_keep_the_stamp() -> None:
         graph.replay()
         torch.npu.synchronize()
         assert torch.equal(holder["out"], eager_out), f"replay {replay} not bitwise"
-        assert torch.equal(channel._RSTD[:T], eager_rstd), f"replay {replay} rstd not bitwise"
-        assert int(channel._STAMP[0].item()) == captured_seq, (
+        assert torch.equal(channel.buffer(res.device)[:T], eager_rstd), (
+            f"replay {replay} rstd not bitwise")
+        assert int(channel.stamp(res.device)[0].item()) == captured_seq, (
             f"replay {replay}: the device stamp must still name the capture-time seq")
     assert channel.peek()["capture_seen"] is True
     # The seq did not grow during replay: no python runs there, so a graph's stamp is frozen.
@@ -313,7 +422,7 @@ def test_a_mismatched_device_stamp_is_refused_in_strict_mode() -> None:
     assert why == "hit" and rstd is not None
     channel.arm(t_max=channel.DEFAULT_T_MAX, strict=True)
     out2, info2 = _fused_combine(res, blk, inj)
-    channel._STAMP[0] = int(info2["seq"]) - 1      # what a stale graph would leave behind
+    channel.stamp(out2.device)[0] = int(info2["seq"]) - 1   # a stale graph's leftover
     rstd, why = channel.try_consume(out2, T, HC, GD, EPS)
     assert rstd is None and why.startswith("device_stamp(")
     assert channel.metrics()["fused_strict_mismatches"] == 1

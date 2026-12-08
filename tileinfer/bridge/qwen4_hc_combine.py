@@ -471,6 +471,10 @@ def _arm_fuse() -> Dict[str, Any]:
     _FUSE_ARMED = True
     hc_combine.set_stats_channel(_channel)
     info["prewarmed"] = bool(_channel.prewarm())
+    # One slot per device, not one per process: the TP=1 bug was a channel built on npu:0 while
+    # this rank's residual lived on npu:1 (P7S2_VERIFY.md §5.4).  Report the whole set so a
+    # service dump shows both devices got a buffer.
+    info["prewarmed_devices"] = [str(dev) for dev in _channel.devices()]
     return info
 
 
