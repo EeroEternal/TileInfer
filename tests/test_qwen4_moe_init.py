@@ -207,24 +207,52 @@ def test_install_fails_closed_without_the_vendor_module(monkeypatch) -> None:
     assert mi.metrics()["ours_calls"] == 0
 
 
-def test_the_auto_default_installs_where_the_device_exists(monkeypatch) -> None:
-    """On a host where the provider is available, the shipped default really does arm it.
+def test_the_auto_default_installs_when_provider_and_probe_agree(monkeypatch) -> None:
+    """The shipped ``auto`` default really does reach the patch step when both gates say yes.
 
     This is the assertion that would have caught "the default was flipped but the installer still
-    short-circuits": it checks the vendor method object actually changes.  On a CPU-only box the
-    provider reports unavailable and the test degrades to the same fail-closed assertion.
+    short-circuits".  The three gates are forced (provider, probe, patcher) instead of read from
+    the box, for two reasons: on a host whose cards are busy the *probe* fails while
+    ``available()`` is still true -- a different, also valid, fail-closed path covered by the next
+    test -- and the real patcher rewrites a process-global vendor class, which must not leak into
+    other tests.
     """
     monkeypatch.delenv("TILEINFER_QWEN4_MOE_INIT_MODE", raising=False)
     monkeypatch.delenv("TILEINFER_DISABLE_QWEN4_MOE_INIT", raising=False)
-    ok, _why = mi.available()
+    monkeypatch.setattr(mi, "available", lambda: (True, "ok"))
+    monkeypatch.setattr(mi, "probe", lambda *a, **k: {"verdict": "ok", "groups": []})
+    called = {}
+
+    def _fake_patch():
+        called["yes"] = True
+        return {"installed": True, "reason": "patched", "targets": 1}
+
+    monkeypatch.setattr(qmi, "_install_patch", _fake_patch)
     report = qmi.install()
     assert report["mode"] == "auto"
-    if ok:
-        assert report["installed"] is True
-        assert qmi._ORIG is not None
-    else:
-        assert report["installed"] is False
-        assert qmi._ORIG is None
+    assert called.get("yes") is True, "the auto default short-circuited before the patcher"
+    assert report["installed"] is True
+
+
+def test_the_auto_default_stays_fail_closed_when_the_probe_disagrees(monkeypatch) -> None:
+    """A provider that is available but a probe that fails must still patch nothing."""
+    monkeypatch.delenv("TILEINFER_QWEN4_MOE_INIT_MODE", raising=False)
+    monkeypatch.delenv("TILEINFER_DISABLE_QWEN4_MOE_INIT", raising=False)
+    monkeypatch.setattr(mi, "available", lambda: (True, "ok"))
+    monkeypatch.setattr(mi, "probe", lambda *a, **k: {"verdict": "failed", "reason": "1 ulp"})
+    patched = {"yes": False}
+
+    def _fake_patch():
+        patched["yes"] = True
+        return {"installed": True, "reason": "patched"}
+
+    monkeypatch.setattr(qmi, "_install_patch", _fake_patch)
+    report = qmi.install()
+    assert report["mode"] == "auto"
+    assert report["installed"] is False
+    assert patched["yes"] is False, "a failed probe must not reach the patcher"
+    assert qmi._ORIG is None
+    assert mi.metrics()["ours_calls"] == 0
 
 
 def test_disable_still_reports_vendor(monkeypatch) -> None:
