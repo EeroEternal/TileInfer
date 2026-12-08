@@ -102,16 +102,68 @@ def _env_down_tiling() -> int:
         return 1
 
 
+#: P0c default.  **On** since the service A/B in ``raw/p0d_serve_ab.json``: three interleaved
+#: rounds of 4K prefill measured TTFT 216.33/217.65/218.xx -> 212.86/212.02/214.xx ms
+#: (-3.6 .. -4.6 ms, -1.6 .. -2.1%) while TPOT stayed flat (-0.004 ms, as expected for a kernel
+#: that only runs above 1536 tokens), with teacher-forced token ids identical and the op bitwise
+#: equal in every group of ``raw/p0c_selftest.json``.  ``TILEINFER_DISABLE_QWEN4_HC_UP_RESIDENT``
+#: (any truthy value) still returns the pristine ``_hc_up_dot_kernel``, and ``=0`` is *not* a
+#: way back on -- the escape is the disable var, exactly like ``_ENV_DOWN_TILING``.
+_UP_RESIDENT_OPT_IN = "TILEINFER_QWEN4_HC_UP_RESIDENT"
+_UP_RESIDENT_ON_BY_DEFAULT = True
+#: P0c band: the resident kernel only runs at/above this token count.  Measured, not guessed
+#: (``.work/qwen4/design/raw/p0c_probe3.json``, ng=3 same-process A/B): T=1024 is **0.995x**
+#: (breakeven -- ``wv`` is re-read ``n_groups`` times whatever ``t`` is, so the smaller grid
+#: stops paying), T=1536 is **0.881x**, T=2048 **0.804x**, T=2689 **0.809x**, T=3840 **0.767x**.
+#: The first shape with a >=5% win is therefore 1536; everything below keeps the old grid.
+_UP_RESIDENT_MIN_T = 1536
+
+
+def _env_up_resident() -> int:
+    """``TILEINFER_DISABLE_QWEN4_HC_UP_RESIDENT`` / ``TILEINFER_QWEN4_HC_UP_RESIDENT``: P0c.
+
+    **Default on**, inside the measured band only.  Precedence, first match wins:
+
+    ``TILEINFER_DISABLE_QWEN4_HC_UP_RESIDENT`` truthy  -> old kernel (the "go back to what
+    shipped" lever; ``=1``, ``=true`` or any unparseable value all mean off).
+    ``TILEINFER_QWEN4_HC_UP_RESIDENT=0/1``             -> explicit either way, so an operator can
+    still turn it off without reaching for the disable var.
+    unset                                              -> ``_UP_RESIDENT_ON_BY_DEFAULT``.
+
+    Any of these only decides *which* up kernel runs; the band (``_UP_RESIDENT_MIN_T``) decides
+    whether the resident one is even eligible, and it never is below 1536 tokens.
+    """
+    raw = os.environ.get("TILEINFER_DISABLE_QWEN4_HC_UP_RESIDENT")
+    if raw is not None:
+        try:
+            if int(raw):
+                return 0
+        except ValueError:
+            return 0
+    opt_in = os.environ.get(_UP_RESIDENT_OPT_IN)
+    if opt_in is not None and opt_in != "":
+        try:
+            return 1 if int(opt_in) else 0
+        except ValueError:
+            pass
+    return 1 if _UP_RESIDENT_ON_BY_DEFAULT else 0
+
+
 _ENV_NUM_PROGRAMS: Optional[int] = _env_programs()
 #: N3: frozen at import like ``_ENV_NUM_PROGRAMS``.  A tiling that changed at runtime would give
 #: ``torch.compile`` two different grids for one recorded graph.
 _ENV_DOWN_TILING: int = _env_down_tiling()
+#: N3: same reason.  Also frozen because the two up kernels have different signatures and a
+#: per-call flip would put two kernel variants behind one dynamo-guarded call.
+_ENV_UP_RESIDENT: int = _env_up_resident()
 _log = logging.getLogger(__name__)
 # One line per process so a service log shows which side of the H1 escape it started on; the
 # kernel profile is the authoritative check (down 105 vs 185 us at T=3840), this is the cheap one.
-_log.info("TileInfer HC down tiling: %s",
+_log.info("TileInfer HC down tiling: %s; up resident: %s",
           "OFF (TILEINFER_DISABLE_QWEN4_HC_DOWN_TILING=1), BM=32" if not _ENV_DOWN_TILING
-          else "on, BM=96 when T>=2688")
+          else "on, BM=96 when T>=2688",
+          f"on, wv resident in L1, T>={_UP_RESIDENT_MIN_T}" if _ENV_UP_RESIDENT
+          else f"OFF (TILEINFER_DISABLE_QWEN4_HC_UP_RESIDENT=1 disables, T>={_UP_RESIDENT_MIN_T} band)")
 
 
 if _TRITON_AVAILABLE:
@@ -464,6 +516,85 @@ if _TRITON_AVAILABLE:
                  mask=tmask[:, None])
 
 
+    @triton.jit
+    def _hc_up_dot_resident_kernel(
+        x_ptr,            # [T, D] bf16
+        w_up_ptr,         # [D, RANK] bf16
+        gamma_ptr,        # [D] fp32
+        rstd_ptr,         # [T, HC] fp32
+        lr_ptr,           # [T, RANK] bf16  (KS == 1 only, see _up_resident_config)
+        out_ptr,          # [T, H] bf16
+        T,
+        n_cb: tl.constexpr,
+        L: tl.constexpr,
+        BT0: tl.constexpr,
+        CB: tl.constexpr,
+        NARROW: tl.constexpr,
+        D_CONST: tl.constexpr,
+        H_CONST: tl.constexpr,
+        HC_CONST: tl.constexpr,
+        RANK_CONST: tl.constexpr,
+    ):
+        """``_hc_up_dot_kernel`` with the up weight hoisted out of the token loop.
+
+        Same operator, **same four streams in the same order**, same narrowing points and the
+        same ``(out / HC) -> bf16`` epilogue -- only the loop nesting changes, so the result is
+        bit-identical (proved by ``.work/qwen4/design/raw/p0c_selftest.py``).  A program is
+        ``(group, cb)``: it loads its four ``[CB, RANK]`` weight tiles **once** into the
+        loop-invariant prologue, then walks ``L`` token blocks of ``BT0`` rows.  ``wv`` traffic
+        drops from one copy per token block to one copy per group, which is what takes T=3840's
+        GM->L1 from 270.3 MB to 154.1 MB (216.8 us vs 282.6 us same-process).
+
+        Cost of the hoist: four ``[CB, RANK]`` bf16 tiles stay live.  They land in ``cbuf``
+        (L1), not UB: at ``BT0=64/CB=64`` bishengir reports 320 KiB of the 512 KiB cbuf
+        (checked by the compiler, hard error above it -- ``CB=128`` does not build) and 64 KiB
+        of UB for the four fp32 ``[BT0, CB]`` vector tiles.  Keeping the four tiles live is also
+        why ``BT0`` is 64 and not 128: 128 doubles both the cbuf ``lr`` tile and the UB tiles.
+        """
+        pid = tl.program_id(0)
+        grp = pid // n_cb
+        cb = pid % n_cb
+        c = cb * CB + tl.arange(0, CB)
+        k = tl.arange(0, RANK_CONST)
+        # Loop-invariant: the four [CB, RANK] stream slabs this program owns.  Read once.
+        wv0 = tl.load(w_up_ptr + (c + 0 * H_CONST)[:, None] * RANK_CONST + k[None, :])
+        wv1 = tl.load(w_up_ptr + (c + 1 * H_CONST)[:, None] * RANK_CONST + k[None, :])
+        wv2 = tl.load(w_up_ptr + (c + 2 * H_CONST)[:, None] * RANK_CONST + k[None, :])
+        wv3 = tl.load(w_up_ptr + (c + 3 * H_CONST)[:, None] * RANK_CONST + k[None, :])
+        for lb in range(L):
+            toff = (grp * L + lb) * BT0 + tl.arange(0, BT0)
+            tmask = toff < T      # the last group's padding blocks are masked, not skipped
+            lr = tl.load(lr_ptr + toff[:, None] * RANK_CONST + k[None, :],
+                         mask=tmask[:, None], other=0.0)
+            out = tl.zeros([BT0, CB], dtype=tl.float32)
+            for s in tl.static_range(HC_CONST):
+                if s == 0:
+                    wv = wv0
+                elif s == 1:
+                    wv = wv1
+                elif s == 2:
+                    wv = wv2
+                else:
+                    wv = wv3
+                row = c + s * H_CONST
+                g = tl.dot(lr, tl.trans(wv))
+                xv = tl.load(x_ptr + toff[:, None] * D_CONST + row[None, :],
+                             mask=tmask[:, None], other=0.0).to(tl.float32)
+                gv = tl.load(gamma_ptr + row).to(tl.float32)
+                rs = tl.load(rstd_ptr + toff * HC_CONST + s, mask=tmask, other=0.0)
+                if NARROW:
+                    gate = tl.sigmoid(g.to(tl.bfloat16).to(tl.float32))
+                    xn = ((xv * (1.0 + gv)[None, :]) * rs[:, None]).to(tl.bfloat16).to(tl.float32)
+                    out += (gate * xn).to(tl.bfloat16).to(tl.float32)
+                else:
+                    gate = tl.sigmoid(g)
+                    xn = ((xv * (1.0 + gv)[None, :]) * rs[:, None])
+                    out += gate * xn
+            out = out / HC_CONST
+            tl.store(out_ptr + toff[:, None] * H_CONST + c[None, :], out.to(tl.bfloat16),
+                     mask=tmask[:, None])
+
+
 def _dot_config(t: int) -> Tuple[int, int, int, int, int, int]:
     """``(BM, BK, KS, BT, CB, n_cb)`` for the tl.dot path.
 
@@ -493,6 +624,39 @@ def _dot_config(t: int) -> Tuple[int, int, int, int, int, int]:
     return bm, bk, ks, bt, cb, n_cb
 
 
+#: Resident-weight up kernel (P0c): the token block it walks and the group count it aims for.
+#: ``BT0=64`` keeps ``lr`` at 32 KiB and the four fp32 ``[BT0, CB]`` tiles at 64 KiB of UB;
+#: ``_UP_RES_GROUPS=3`` is the measured optimum at T=3840 (3 groups x 32 channel blocks = 96
+#: programs, L=20 slots each, 3.4 waves of 28 cores): 216.8 us / 154.1 MB against 227.8 us /
+#: 170.9 MB at 7 groups and 220.5 us at 5, all same-process, and 211.7 us in the prototype's
+#: 12-group table.  Fewer groups means fewer ``wv`` re-reads, and 96 programs still hide the
+#: token stream; one group (grid 32) falls off a cliff at 260.6 us.
+_UP_RES_BT0 = 64
+_UP_RES_GROUPS = 3
+
+
+def _up_resident_config(t: int) -> Tuple[int, int, int]:
+    """``(n_groups, L, BT0)`` for ``_hc_up_dot_resident_kernel`` at ``t`` tokens.
+
+    ``L`` targets ``_UP_RES_GROUPS`` groups and ``n_groups`` is then the *smallest* count that
+    still covers every token block, so the padded slots of the last group never exceed one
+    group's worth of work.  At T=3840 (60 blocks of 64): ``L=20``, ``n_groups=3``,
+    ``grid = 3 * 32 = 96`` -- the gated point.  T=2689 gives ``L=15``, T=2048 ``L=11``,
+    T=1536 ``L=8``; all three keep ``n_groups=3``.  Below the band the caller keeps the old
+    kernel (``_UP_RESIDENT_MIN_T``), so ``t < 1536`` never reaches this configuration.
+
+    No shape can index out of range: the walk stops at ``grp * L + l == n_groups * L`` slots and
+    every slot masks its rows with ``toff < t`` (the same mask the old kernel uses), so the tail
+    block of the last group is a masked store, not a different code path.  The resident kernel
+    is the ``KS == 1`` shape only, which the caller guarantees (``_dot_config`` sets ``KS=1``
+    for every ``t >= 128``).
+    """
+    nblocks = -(-t // _UP_RES_BT0)
+    l_blocks = -(-nblocks // _UP_RES_GROUPS)
+    n_groups = -(-nblocks // l_blocks)
+    return n_groups, l_blocks, _UP_RES_BT0
+
+
 def _launch_dot(x, down, up, gamma, rstd, lr, part, h_out, inj, gate_w, t, eps, has_gate,
                 narrow):
     bm, bk, ks, bt, cb, n_cb = _dot_config(t)
@@ -510,11 +674,23 @@ def _launch_dot(x, down, up, gamma, rstd, lr, part, h_out, inj, gate_w, t, eps, 
         KS=ks, BM=bm, BK=bk, HAS_GATE=(has_gate and ks == 1), NARROW=narrow, EPS=float(eps),
         D_CONST=D, H_CONST=H, HC_CONST=HC, RANK_CONST=RANK,
     )
-    _hc_up_dot_kernel[(n_mb * n_cb,)](
-        x, up, gamma, rstd, lr, (part if ks > 1 else lr), h_out, t,
-        n_cb=n_cb, KS=ks, BT=bt, CB=cb, NARROW=narrow,
-        D_CONST=D, H_CONST=H, HC_CONST=HC, RANK_CONST=RANK,
-    )
+    if _ENV_UP_RESIDENT and t >= _UP_RESIDENT_MIN_T and ks == 1:
+        # P0c (off unless TILEINFER_QWEN4_HC_UP_RESIDENT=1): same operator, with the four
+        # up-weight slabs hoisted out of the token loop.  Bit-identical, 0.767x at T=3840,
+        # 0.881x at T=1536 -- below ``_UP_RESIDENT_MIN_T`` the old kernel stays, because the
+        # wv re-reads are per group and no longer amortise there.
+        n_groups, l_blocks, bt0 = _up_resident_config(t)
+        _hc_up_dot_resident_kernel[(n_groups * n_cb,)](
+            x, up, gamma, rstd, lr, h_out, t,
+            n_cb=n_cb, L=l_blocks, BT0=bt0, CB=cb, NARROW=narrow,
+            D_CONST=D, H_CONST=H, HC_CONST=HC, RANK_CONST=RANK,
+        )
+    else:
+        _hc_up_dot_kernel[(n_mb * n_cb,)](
+            x, up, gamma, rstd, lr, (part if ks > 1 else lr), h_out, t,
+            n_cb=n_cb, KS=ks, BT=bt, CB=cb, NARROW=narrow,
+            D_CONST=D, H_CONST=H, HC_CONST=HC, RANK_CONST=RANK,
+        )
 
 
 def pick_blocks(t: int, num_programs: int) -> Tuple[int, int, int, int, int, int, int, int]:
