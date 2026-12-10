@@ -236,6 +236,24 @@ HOOKS: Dict[str, CompatHook] = {
         evidence=".work/qwen4/design/P2_IMPL.md",
         notes="merges each 4->2 store pair into one launch",
     ),
+    "qwen4_sampler_topk": CompatHook(
+        name="qwen4_sampler_topk",
+        kind="monkeypatch",
+        target=(
+            "vllm_ascend.worker.v2.sample.apply_top_k_top_p:"
+            "apply_top_k_top_p"
+        ),
+        installer="tileinfer.bridge.qwen4_sampler:install",
+        disable_env="TILEINFER_DISABLE_QWEN4_SAMPLER_TOPK",
+        delete_when=(
+            "vllm-ascend stops sorting the full vocabulary for top-k/top-p"
+        ),
+        evidence="docs/notes/qwen4-sampler-topk.md",
+        notes=(
+            "opt-in via TILEINFER_QWEN4_SAMPLER_TOPK=1; partial top-k keeps the "
+            "k-th boundary tie set (up to 128 equal values), otherwise delegates"
+        ),
+    ),
     "muse_v_contiguous": CompatHook(
         name="muse_v_contiguous",
         kind="model_side_numeric_fix",
@@ -359,6 +377,7 @@ BRINGUP_HOOKS: tuple[str, ...] = (
     "qwen4_moe_finalize",
     "qwen4_gbsa_compress",
     "qwen4_gbsa_store",
+    "qwen4_sampler_topk",
 )
 
 

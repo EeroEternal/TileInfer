@@ -48,6 +48,7 @@ def test_every_env_gated_feature_is_in_the_bringup_pass() -> None:
         "qwen4_moe_finalize",
         "qwen4_gbsa_compress",
         "qwen4_gbsa_store",
+        "qwen4_sampler_topk",
     }
     for name in compat_hooks.BRINGUP_HOOKS:
         assert name in compat_hooks.HOOKS, f"{name} is not declared"
@@ -106,7 +107,7 @@ def test_switch_on_without_an_install_is_a_warning(monkeypatch, caplog) -> None:
 
 
 def test_the_report_is_one_line_per_process_with_every_feature(monkeypatch) -> None:
-    """The absence of a column is itself a bug: all four features report on one line, always.
+    """The absence of a column is itself a bug: all features report on one line, always.
 
     One line per process, never de-duplicated across ranks: collapsing them once hid the real
     "this rank never installed" bug.  ``pid``/``rank`` belong on the line for the same reason.
@@ -114,12 +115,17 @@ def test_the_report_is_one_line_per_process_with_every_feature(monkeypatch) -> N
     monkeypatch.delenv("TILEINFER_QWEN4_MOE_DOWN", raising=False)
     rows = selfreport.log_feature_report(stream=False)
     assert [r["feature"] for r in rows] == [
-        "hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine",
+        "hc_mix",
+        "gbsa_compress",
+        "gbsa_store",
+        "moe_down",
+        "hc_combine",
+        "sampler_topk",
     ]
     line = selfreport.report_line(rows, pid=1234, rank=3)
     assert "\n" not in line
     assert line.startswith("[tileinfer] pid=1234 rank=3 features ")
-    for name in ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine"):
+    for name in ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine", "sampler_topk"):
         assert f"{name}=" in line, line
 
 
