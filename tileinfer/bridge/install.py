@@ -278,7 +278,7 @@ def apply_plan(plan: Plan, *, source: str, axes=None) -> bool:
     except Exception as exc:  # noqa: BLE001 - a bring-up patch must not break startup
         _STATUS["bringup"] = {"error": f"{type(exc).__name__}: {exc}"}
 
-    # One deterministic line per process, naming all four features with requested / installed /
+    # One deterministic line per process, naming all features with requested / installed /
     # a short reason.  "Switch on, nothing installed" still gets its own WARNING.  Never raises.
     try:
         from .selfreport import log_feature_report
