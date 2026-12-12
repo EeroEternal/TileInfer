@@ -36,17 +36,20 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger("tileinfer.bridge")
 
 _TRUE = {"1", "true", "yes", "on"}
+#: Explicit off values for a landed-by-default switch (unset/unrecognized keeps the default on).
+_FALSE = {"0", "false", "no", "off", "disable", "disabled"}
 
 #: The features this report is contracted to name on every line, in this order.  ``hc_combine``
-#: (P7) and ``sampler_topk`` are opt-in: an opt-in feature is exactly the kind whose
-#: "the switch is on and nothing happened" failure must be visible.
+#: (P7) is here from the start even though it is opt-in: an opt-in feature is exactly the kind
+#: whose "the switch is on and nothing happened" failure must be visible.  ``step_prep`` (R57)
+#: was appended after R71 found that ``grep step.prep`` matched **nothing** in either B2 arm:
+#: the capability's install reason only ever reached one log record, so "off" and "refused to
+#: bind" looked identical from outside.
 KNOWN_FEATURES = (
-    "hc_mix",
-    "gbsa_compress",
-    "gbsa_store",
-    "moe_down",
-    "hc_combine",
-    "sampler_topk",
+    "hc_mix", "gbsa_compress", "gbsa_store", "gbsa_compress_store", "gbsa_union",
+    "moe_down", "hc_combine", "sampler_topk", "step_prep",
+    "meta_fuse", "moe_expert_hit", "moe_probe", "host_attr", "mtp_compat", "shm_no_spin",
+    "element_waste", "indexer_bypass", "compress_skip",
 )
 
 STATUS_INSTALLED = "installed"
@@ -176,6 +179,7 @@ def feature_states() -> List[Dict[str, Any]]:
         ),
         state=store,
     )
+
     cs = _block("tileinfer.bridge.qwen4_gbsa", "compress_store_metrics")
     cs_installed = bool(cs.get("installed"))
     add(
@@ -196,7 +200,6 @@ def feature_states() -> List[Dict[str, Any]]:
         reason=str(union.get("reason") or ("ok" if union_installed else "not installed")),
         state=union,
     )
-
     md = _block("tileinfer.bridge.qwen4_moe_down")
     md_installed = bool(md.get("installed"))
     add(
@@ -228,6 +231,207 @@ def feature_states() -> List[Dict[str, Any]]:
         installed=sm_installed,
         reason=str(sm.get("reason") or ("ok" if sm_installed else "not installed")),
         state=sm,
+    )
+    # ``step_prep`` (R57) publishes its own reason, which is the *only* place the fail-closed
+    # causes (anchor drift, no triton, an unknown vendor global) are spelled out; R71 found
+    # ``grep step.prep`` matched zero lines in both B2 arms before this row existed.
+    #
+    # Since R103 the switch is **on by default**, so ``requested`` can no longer be "the env said
+    # 1": it is the feature's own configuration answer (``state()['enabled']``, unset = on) minus
+    # the model-scope answer (``applicable``).  Without the second half, every LFM3/Nemotron start
+    # would print ``requested-but-not-installed`` for a capability their model does not have --
+    # a warning nobody should learn to ignore.  An explicitly disabled feature stays
+    # ``not-requested``, which is what ``TILEINFER_DISABLE_QWEN4_STEP_PREP=1`` must say.
+    spp = _block("tileinfer.bridge.qwen4_step_prep")
+    sp_installed = bool(spp.get("installed"))
+    sp_enabled = spp.get("enabled")
+    sp_requested = (
+        bool(sp_enabled) and bool(spp.get("applicable", True))
+        if sp_enabled is not None
+        else _truthy("TILEINFER_STEP_PREP_QSA")
+    )
+    add(
+        "step_prep",
+        "TILEINFER_STEP_PREP_QSA",
+        requested=sp_requested,
+        installed=sp_installed,
+        reason=str(spp.get("reason") or ("ok" if sp_installed else "not installed")),
+        state=spp,
+    )
+    # ``meta_fuse`` (A0 of the Qwen4 meta-fuse design) is the one row whose *reason* is the
+    # proof: ``hits`` / ``calls`` / ``dupes_skipped`` / ``installed_where``.  An install with
+    # ``calls > 0`` and ``hits == 0`` is reported as FAILED inside the reason, because an
+    # install that never dedupes is a broken install, not a fast one (design §7.3/§9#6).
+    mf = _block("tileinfer.bridge.qwen4_meta_fuse")
+    mf_installed = bool(mf.get("installed"))
+    add(
+        "meta_fuse",
+        "TILEINFER_QWEN4_META_FUSE",
+        requested=(_truthy("TILEINFER_QWEN4_META_FUSE")
+                   and not _truthy("TILEINFER_DISABLE_QWEN4_META_FUSE")),
+        installed=mf_installed,
+        reason=str(mf.get("reason") or ("ok" if mf_installed else "not installed")),
+        state=mf,
+    )
+    # ``moe_expert_hit`` is a *measurement* switch, not an optimisation: its reason carries the
+    # routing census (steps / p50 / p90 / max / E_hit/256) once calls have been recorded, so the
+    # one-line report is enough to decide whether the grouped-matmul headroom can be computed at
+    # all.  It never claims a speed-up, and its caveat (one device sync per MoE call) travels in
+    # the same reason.
+    meh = _block("tileinfer.bridge.moe_expert_hit")
+    meh_installed = bool(meh.get("installed"))
+    add(
+        "moe_expert_hit",
+        "TILEINFER_MOE_EXPERT_HIT",
+        requested=_truthy("TILEINFER_MOE_EXPERT_HIT"),
+        installed=meh_installed,
+        reason=str(meh.get("reason") or ("ok" if meh_installed else "not installed")),
+        state=meh,
+    )
+    # ``moe_probe`` answers "which class owns the MoE call" with counts, not measurements: the
+    # reason is ``a=<hits> b=<hits|unresolved> ... first <key>:<class>/<quant_method>``, so a
+    # zero on every target is visible in the same line as a hit on the right one.
+    mp = _block("tileinfer.bridge.moe_probe")
+    mp_installed = bool(mp.get("installed"))
+    add(
+        "moe_probe",
+        "TILEINFER_MOE_PROBE",
+        requested=_truthy("TILEINFER_MOE_PROBE"),
+        installed=mp_installed,
+        reason=str(mp.get("reason") or ("ok" if mp_installed else "not installed")),
+        state=mp,
+    )
+    # ``host_attr`` is the host-side attribution probe: its reason is the bind evidence
+    # (``wrapped=``) and the current ranking's top function, because "armed but never bound"
+    # and "bound and measured nothing" must not look the same on the one line.  Its caveat
+    # (cProfile ~1 us/call, ranking only) travels in the state rather than the short reason so
+    # the column keeps its length.
+    ha = _block("tileinfer.bridge.host_attr")
+    ha_installed = bool(ha.get("installed"))
+    add(
+        "host_attr",
+        "TILEINFER_HOST_ATTR",
+        requested=(_truthy("TILEINFER_HOST_ATTR")
+                   and not _truthy("TILEINFER_DISABLE_HOST_ATTR")),
+        installed=ha_installed,
+        reason=str(ha.get("reason") or ("ok" if ha_installed else "not installed")),
+        state=ha,
+    )
+    # ``mtp_compat`` is the Qwen4 MTP draft-config shim: on by default, so its reason must say
+    # *why* it is in place (``wrapped ...``) and how many draft configs it rewrote, otherwise
+    # "installed but never fired" and "never installed" look identical on the MTP arm.
+    mc = _block("tileinfer.bridge.qwen4_mtp_compat", "status")
+    mc_installed = bool(mc.get("installed"))
+    injections = int(mc.get("injections") or 0)
+    add(
+        "mtp_compat",
+        "TILEINFER_DISABLE_QWEN4_MTP_COMPAT",
+        requested=(not _truthy("TILEINFER_DISABLE_QWEN4_MTP_COMPAT")),
+        installed=mc_installed,
+        reason=(
+            f"{mc.get('reason') or 'ok'}; injections={injections}; "
+            f"padding_fix={'on' if mc.get('padding_fix') else 'off'}"
+            if mc_installed
+            else str(mc.get("reason") or "not installed")
+        ),
+        state=mc,
+    )
+    # ``shm_no_spin`` is the GIL-starvation fix: its reason must distinguish "the switch is on
+    # and readers really got busy_loop_s=0" (``readers=`` / ``busy_loop_s_seen=``) from "the
+    # wrap was installed but no reader was constructed after it" - the latter is the "installed
+    # too late to matter" failure that no other column would show.
+    sns = _block("tileinfer.bridge.qwen4_shm_no_spin")
+    sns_installed = bool(sns.get("installed"))
+    add(
+        "shm_no_spin",
+        "TILEINFER_QWEN4_SHM_NO_SPIN",
+        requested=(_truthy("TILEINFER_QWEN4_SHM_NO_SPIN")
+                   and not _truthy("TILEINFER_DISABLE_QWEN4_SHM_NO_SPIN")),
+        installed=sns_installed,
+        # The self-proof comes first: ``short_reason`` truncates at 72 chars, and
+        # "readers=1 busy_loop_s_seen=0.0" is the part that proves the injection reached a real
+        # reader - the install sentence itself is already in the log and in ``state``.
+        reason=(
+            f"readers={int(sns.get('readers') or 0)} "
+            f"busy_loop_s_seen={sns.get('busy_loop_s_seen')} "
+            f"writers={int(sns.get('writers') or 0)}; {sns.get('reason') or 'ok'}"
+            f"{'; spinloop_ext=1 (C spin still holds the GIL)' if sns.get('spinloop_ext') else ''}"
+            if sns_installed
+            else str(sns.get("reason") or "not installed")
+        ),
+        state=sns,
+    )
+    # ``element_waste`` is landed on by default (rollback: the disable var or an explicit 0).
+    # ``sites`` is the part that matters: the arm claims three *named* sites, so "armed" must
+    # never read the same as "one site bound"; ``core`` is the fail-closed allocation gate.
+    ew = _block("tileinfer.bridge.qwen4_element_waste")
+    ew_installed = bool(ew.get("installed"))
+    add(
+        "element_waste",
+        "TILEINFER_QWEN4_ELEMENT_WASTE",
+        # Landed default: on unless an explicit off value or the rollback var says otherwise.
+        requested=(not _truthy("TILEINFER_DISABLE_QWEN4_ELEMENT_WASTE")
+                   and os.environ.get("TILEINFER_QWEN4_ELEMENT_WASTE", ""
+                                      ).strip().lower() not in _FALSE),
+        installed=ew_installed,
+        reason=(
+            f"sites={len(ew.get('sites') or [])} gdn={ew.get('gdn_binding') or '?'}"
+            f" core={int(bool(ew.get('gdn_core_ok')))}"
+            f"(cand={int(ew.get('gdn_candidates') or 0)}"
+            f"/adopted={int(ew.get('gdn_adopted') or 0)}"
+            f"/late={int(ew.get('gdn_late_adopt') or 0)}) "
+            f"skipped={int(ew.get('zeros_skipped') or 0)}"
+            f"+{int(ew.get('qsa_zeros_skipped') or 0)} kept={int(ew.get('zeros_kept') or 0)}"
+            f"+{int(ew.get('qsa_zeros_kept') or 0)} ({ew.get('counter_scope') or 'eager only'})"
+            # An arm installed on a class nothing calls is the A1 failure: it must not read as
+            # "armed, zero gain".  ``cand>0, adopted==0, late==0`` is that exact state.
+            + (" GATE-NEVER-FIRED"
+               if (int(ew.get("gdn_candidates") or 0) > 0
+                   and int(ew.get("gdn_adopted") or 0) == 0
+                   and int(ew.get("gdn_late_adopt") or 0) == 0)
+               else "")
+            if ew_installed
+            else str(ew.get("reason") or "not installed")
+        ),
+        state=ew,
+    )
+    # ``indexer_bypass`` (P1) and ``compress_skip`` (P3).  The reason is the evidence: an install
+    # with ``calls > 0`` and ``bypassed == 0`` is a gate that never certified a step, and the
+    # last ``skipped_reason`` says which condition held instead.
+    ib = _block("tileinfer.bridge.qwen4_indexer_bypass")
+    ib_installed = bool(ib.get("installed"))
+    cskip_installed = bool(ib.get("compress_installed"))
+    bypassed = int(ib.get("bypassed") or 0)
+    calls = int(ib.get("calls") or 0)
+    add(
+        "indexer_bypass",
+        "TILEINFER_QWEN4_INDEXER_BYPASS",
+        requested=(_truthy("TILEINFER_QWEN4_INDEXER_BYPASS")
+                   and not _truthy("TILEINFER_DISABLE_QWEN4_INDEXER_BYPASS")),
+        installed=ib_installed,
+        reason=(
+            f"calls={calls} bypassed={bypassed} meta={int(ib.get('bypassed_metadata') or 0)} "
+            f"reason={ib.get('skipped_reason') or '?'} graph={int(bool(ib.get('graph_mode')))}"
+            + (" GATE-NEVER-FIRED" if calls and not bypassed else "")
+            if ib_installed
+            else str(ib.get("reason") or "not installed")
+        ),
+        state=ib,
+    )
+    ccalls = int(ib.get("compress_calls") or 0)
+    cskipped = int(ib.get("compress_skipped") or 0)
+    add(
+        "compress_skip",
+        "TILEINFER_QWEN4_COMPRESS_SKIP",
+        requested=(_truthy("TILEINFER_QWEN4_COMPRESS_SKIP")
+                   and not _truthy("TILEINFER_DISABLE_QWEN4_COMPRESS_SKIP")),
+        installed=cskip_installed,
+        reason=(
+            f"calls={ccalls} skipped={cskipped} reason={ib.get('compress_reason') or '?'}"
+            if cskip_installed
+            else str(ib.get("compress_reason") or "not installed")
+        ),
+        state=ib,
     )
     return rows
 

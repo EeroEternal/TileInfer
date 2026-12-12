@@ -21,15 +21,15 @@ dynamic = ["version"]
 # The host side (interface, planning, reference backend) needs nothing but torch.
 # Device-side kernels need torch_npu + the TileLang Ascend toolchain, which cannot be resolved
 # from PyPI (the wheel is published as a GitHub release of tile-ai/tilelang-ascend) — see
-# docs/architecture.md, "Environment".
+# docs/archive-index.md（原 `architecture.md` 的 "Environment" 一节）廉价说明这条约束。
 dependencies = ["torch>=2.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "pytest-timeout", "tabulate", "rich"]
 npu = ["torch_npu"]
 # The engine this package adapts.  Pinned to the 0.23 line: the bridge wraps 0.23's
-# `CudagraphDispatcher` and vllm-ascend 0.23's platform hook, and `docs/notes/vllm-api-0.23.md`
-# is the transcription they were checked against.
+# `CudagraphDispatcher` and vllm-ascend 0.23's platform hook; the API transcription they
+# were checked against is retired (see `docs/archive-index.md`, `vllm-api-0.23.md`).
 vllm = ["vllm>=0.23,<0.24"]
 
 [project.scripts]
@@ -41,7 +41,7 @@ tileinfer = "tileinfer.cli.main:main"
 
 # v3 registers exactly one slot: the general plugin.  There is deliberately no
 # `vllm.platform_plugins` entry: vllm-ascend owns the platform slot and a second claimant makes
-# the process refuse to start (docs/integration.md §2).  vLLM loads general plugins in every
+# the process refuse to start (docs/archive-index.md（原 `integration.md` §2）).  vLLM loads general plugins in every
 # process of a server (API server, EngineCore, workers); the bridge's `install()` is idempotent
 # and never raises, so loading it everywhere is safe.
 [project.entry-points."vllm.general_plugins"]

@@ -331,7 +331,7 @@ def test_launch_of_an_empty_batch_never_reaches_the_kernel(on_npu, monkeypatch) 
 def test_serve_delegates_when_disabled(monkeypatch) -> None:
     vendor, _ = _arm(monkeypatch, mode="vendor")
     residual, block, injection = _tensors()
-    out = kernel.serve(residual, block, injection, 4)
+    out = kernel.serve(residual, block, injection, 4, has_gate=True)
     assert vendor.calls == 1 and float(out.max()) == 7.0
     assert kernel.metrics()["fallback_disabled"] == 1
     assert kernel.metrics()["delegated_calls"] == 1
@@ -340,7 +340,7 @@ def test_serve_delegates_when_disabled(monkeypatch) -> None:
 
 def test_serve_delegates_out_of_band(monkeypatch) -> None:
     vendor, _ = _arm(monkeypatch, t_min=1024)
-    kernel.serve(*_tensors(rows=64), 4)
+    kernel.serve(*_tensors(rows=64), 4, has_gate=True)
     assert vendor.calls == 1
     assert kernel.metrics()["fallback_band"] == 1
 
@@ -348,14 +348,14 @@ def test_serve_delegates_out_of_band(monkeypatch) -> None:
 def test_serve_delegates_on_a_shape_it_cannot_serve(monkeypatch) -> None:
     vendor, _ = _arm(monkeypatch)
     residual, block, injection = _tensors()
-    kernel.serve(residual, block[:, :1024], injection, 4)
+    kernel.serve(residual, block[:, :1024], injection, 4, has_gate=True)
     assert vendor.calls == 1
     assert kernel.metrics()["fallback_shape"] == 1
 
 
 def test_serve_delegates_inside_a_capture_that_starts_before_the_probe(monkeypatch) -> None:
     vendor, seen = _arm(monkeypatch, capturing=True, probed=False)
-    kernel.serve(*_tensors(), 4)
+    kernel.serve(*_tensors(), 4, has_gate=True)
     assert vendor.calls == 1
     assert kernel.metrics()["fallback_capture"] == 1
     assert seen["probe"] == 0, "a capture must not freeze an unproven decision"
@@ -363,7 +363,7 @@ def test_serve_delegates_inside_a_capture_that_starts_before_the_probe(monkeypat
 
 def test_serve_delegates_when_the_probe_says_failed(monkeypatch) -> None:
     vendor, seen = _arm(monkeypatch, probe_ok=False, probed=False)
-    kernel.serve(*_tensors(), 4)
+    kernel.serve(*_tensors(), 4, has_gate=True)
     assert vendor.calls == 1 and seen["probe"] == 1
     assert kernel.metrics()["fallback_probe"] == 1
 
@@ -377,7 +377,7 @@ def test_serve_uses_the_kernel_once_the_probe_passed(monkeypatch) -> None:
         return sentinel
 
     vendor, _ = _arm(monkeypatch, launch=fake_launch)
-    out = kernel.serve(*_tensors(), 4)
+    out = kernel.serve(*_tensors(), 4, has_gate=True)
     assert out is sentinel and calls["n"] == 1 and vendor.calls == 0
     assert kernel.metrics()["ours_calls"] == 1
     assert kernel.metrics()["delegated_calls"] == 0
@@ -388,12 +388,12 @@ def test_a_kernel_error_retires_the_replacement(monkeypatch) -> None:
         raise RuntimeError("simulated device OOM")
 
     vendor, _ = _arm(monkeypatch, launch=boom)
-    out = kernel.serve(*_tensors(), 4)
+    out = kernel.serve(*_tensors(), 4, has_gate=True)
     assert float(out.max()) == 7.0 and vendor.calls == 1
     assert kernel.metrics()["kernel_errors"] == 1
     assert kernel.metrics()["enabled"] is False                 # retired ...
     assert "simulated device OOM" in kernel.metrics()["retired_reason"]
-    kernel.serve(*_tensors(), 4)                                # ... and it stops trying
+    kernel.serve(*_tensors(), 4, has_gate=True)                                # ... and it stops trying
     assert vendor.calls == 2
     assert kernel.metrics()["fallback_probe"] == 1
 
@@ -627,9 +627,14 @@ def test_the_trace_surface_is_one_op_call(monkeypatch) -> None:
     seen = {}
     sentinel = torch.ones((2, 8192), dtype=torch.bfloat16)
 
-    def fake_serve(residual, block_output, injection, hc_count, eps=-1.0):
+    # ``defer`` joined the op signature with the epilogue fold ("L1", default off): the plain
+    # ``combine`` path always passes False, and the pair head (``combine_and_mix``) passes True.
+    def fake_serve(residual, block_output, injection, hc_count, eps=-1.0, *, has_gate,
+                   defer=False):
         seen["hc"] = int(hc_count)
+        seen["has_gate"] = has_gate
         seen["eps"] = float(eps)
+        seen["defer"] = bool(defer)
         return sentinel
 
     monkeypatch.setattr(kernel, "serve", fake_serve)
@@ -642,6 +647,15 @@ def test_the_trace_surface_is_one_op_call(monkeypatch) -> None:
                                torch.zeros((2, 2048), dtype=torch.bfloat16),
                                torch.zeros((2, 4), dtype=torch.bfloat16), original)
     assert out is sentinel and seen["hc"] == 4
+    assert seen["defer"] is False, "a bare combine() is never a pair head: it must not defer"
+    # The site's gate presence is read from the module itself (``_textgr_gate``), the same
+    # attribute ``_mix_impl`` reads; a module without one is the gate-less final mixer.
+    assert seen["has_gate"] is False
+    module._textgr_gate = torch.zeros((4, 8192), dtype=torch.bfloat16)
+    bridge._combine_impl(module, torch.zeros((2, 8192), dtype=torch.bfloat16),
+                         torch.zeros((2, 2048), dtype=torch.bfloat16),
+                         torch.zeros((2, 4), dtype=torch.bfloat16), original)
+    assert seen["has_gate"] is True
     # P7 stage 2: the module's own ``rms_norm_eps`` is what the combine op is told, i.e. the same
     # number ``_mix_impl`` later reads from the same attribute - the channel's rstd uses it.
     assert seen["eps"] == 1e-5
@@ -707,9 +721,18 @@ def test_the_kernel_branches_on_rows_only() -> None:
 # declaration wiring (acceptance §5: no capability with a single provider)
 # --------------------------------------------------------------------------- #
 def test_hc_combine_is_the_fourteenth_capability() -> None:
+    # HC.combine was the 14th.  R57 appended ``step.prep.qsa`` as the 15th, the MTP round
+    # appended ``spec.mtp`` as the 16th, and the v2 region round appended
+    # ``region.qwen4_layer`` as the 17th (a region anchor, optional and opt-in only, appended
+    # under the same rule), so the closed set is four longer and HC.combine is no longer last
+    # -- the pin stays here because "the vocabulary is closed" is only meaningful if a new
+    # entry has to come past this test.
     assert Capability.HC_COMBINE.value == "hc.combine"
-    assert len(CAPABILITIES) == 14
-    assert CAPABILITIES[-1] is Capability.HC_COMBINE
+    assert len(CAPABILITIES) == 17
+    assert Capability.STEP_PREP_QSA.value == "step.prep.qsa"
+    assert CAPABILITIES[-3] is Capability.STEP_PREP_QSA
+    assert CAPABILITIES[-2] is Capability.SPEC_MTP
+    assert CAPABILITIES[-1] is Capability.REGION_QWEN4_LAYER
 
 
 def test_hc_combine_has_a_vendor_baseline_and_our_candidate() -> None:
@@ -777,9 +800,12 @@ def test_the_metrics_dump_carries_the_hc_combine_block() -> None:
     block = M.COUNTERS.snapshot()["hc_combine"]
     for key in ("installed", "mode", "default_on", "band", "probe", "ours_calls",
                 "delegated_calls", "fallback_shape", "fallback_band", "fallback_capture",
-                "kernel_errors"):
+                "kernel_errors", "tl_calls", "tl_fired"):
         assert key in block, key
-    assert block["default_on"] is True
+    assert block["default_on"] is True                 # the bridge (Triton) stays default-on
+    assert block["tl"]["default_on"] is False          # the TL carrier is A/B-only (reverted)
+    assert block["tl"]["mode"] == "off"
+    assert block["tl"]["tl_calls"] == 0 and block["tl"]["tl_fired"] == 0
     assert block["band"]["t_min"] == 1
 
 

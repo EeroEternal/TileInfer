@@ -52,6 +52,61 @@ _MAMBA2_TARGETS: Dict[str, Sequence[str]] = {
 }
 
 
+#: R57 ``step.prep.qsa``: two seams, not two operators.  The first is a **module global** that
+#: the vendor itself swaps (``vllm_ascend/models/qwen4_exp/qsa.py:823``), the second a **class
+#: attribute**; both are single Python entry points whose whole output is one integer chain, so
+#: bit-exactness needs proving in one place per seam and the rollback granularity is "the whole
+#: chain".  Listed here so the table names what the plan selects, and so a version that renames
+#: either one fails visibly instead of silently keeping the vendor path.
+_STEP_PREP_TARGETS: Dict[str, str] = {
+    "build_qsa_metadata": "vllm.models.qwen4_exp.common.qsa_indexer:build_qsa_metadata",
+    "prepare_gbsa": (
+        "vllm_ascend.models.qwen4_exp.input_adapter:"
+        "Qwen4ExpPreparedInputAdapter._prepare_gbsa"
+    ),
+}
+
+
+def _install_step_prep(report: ImplReport) -> None:
+    """Bind R57's two step-prep seams; the vendor path stays for any shape we do not cover."""
+    from tileinfer.bridge import qwen4_step_prep
+
+    state = qwen4_step_prep.install(report)
+    report.extra["step_prep"] = state
+
+
+def _install_spec_mtp(report: ImplReport) -> None:
+    """Install the Qwen4 MTP compatibility shim for a plan that selects ``spec.mtp``.
+
+    The capability's *decision* side is the ``speculative_config`` injection, and that happens
+    in ``autostart`` because it must reach ``EngineArgs`` before vLLM builds
+    ``SpeculativeConfig`` - a provider binder runs long after that.  What a binder can do, and
+    what it must do, is make the configuration viable: without the draft-config rewrite and the
+    padding-shard patch the injected ``method="mtp"`` rebuilds a second 40-layer Qwen4 and the
+    server dies on the duplicate GDN layer name.  So a selection without this seam is a start
+    that fails, which is exactly what ``report.failed`` should mean.
+
+    It is idempotent with ``bridge.install``'s unconditional call (which exists so the legacy
+    ``EXTRA_VLLM_ARGS="--speculative-config"`` arm keeps working); the difference is that a
+    *plan-selected* capability is not allowed to proceed with the shim missing.
+    """
+    from tileinfer.bridge import qwen4_mtp_compat
+
+    if not qwen4_mtp_compat.enabled():
+        # The rollback arm is not a failure: the plan asked for the capability, the operator
+        # asked for the rollback, and the vendor path runs.  Say so in the same vocabulary the
+        # other switches use (``report.disabled``) so the self-report does not call it broken.
+        report.disabled.append(f"spec.mtp ({qwen4_mtp_compat.DISABLE_ENV})")
+        report.extra["spec_mtp"] = {"installed": False, "reason": "disabled by rollback switch"}
+        return
+    state = qwen4_mtp_compat.install()
+    report.extra["spec_mtp"] = state
+    if state.get("installed"):
+        report.installed.append("spec.mtp:mtp_compat")
+        return
+    report.failed["spec.mtp:mtp_compat"] = str(state.get("reason") or "not installed")
+
+
 def _resolve(path: str) -> tuple[Any, str]:
     module_path, _, name = path.rpartition(".")
     if not module_path:
@@ -239,6 +294,15 @@ def install(plan: Any, *, allow_unservable: bool = False) -> ImplReport:
 
     for selection in non_vendor:
         name = str(selection.provider)
+        covered_by = str(getattr(selection, "covered_by", "") or "")
+        if covered_by:
+            # A covered row is a *record*, not an implementation: the region owner that the
+            # plan selected writes those weights.  Installing both was the review's R2
+            # ("double replacement") - the plan had the field, the installer never read it.
+            report.skipped.append(
+                f"{selection.capability}: covered by {covered_by}; not installed"
+            )
+            continue
         if name in seen:
             continue
         seen.add(name)

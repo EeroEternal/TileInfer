@@ -163,6 +163,33 @@ VENDOR_PROVIDERS: Dict[Capability, ProviderSpec] = {
         evidence="baseline",
         delete_when="never - this is the baseline",
     ),
+    Capability.STEP_PREP_QSA: ProviderSpec(
+        capability=Capability.STEP_PREP_QSA,
+        name="vllm_ascend.qsa_step_prep",
+        # Module paths, not ``"module:Class"`` locators: outside ``bridge/`` a locator string is
+        # an engine import in disguise (``tests/test_layer_deps.py``).  Two modules because the
+        # capability is two seams (``qsa_indexer.build_qsa_metadata`` and
+        # ``Qwen4ExpPreparedInputAdapter._prepare_gbsa``), and the baseline is both of them.
+        impl="vllm.models.qwen4_exp.common.qsa_indexer",
+        source="vendor",
+        graphable=False,
+        # ``graphable`` is explicitly False, not unknown: this chain runs **once per step,
+        # outside the captured forward** (that is the capability's definition), so it is never
+        # captured.  ``graph_safe`` is measured True: the service runs exactly this chain around
+        # 51 captured decode graphs with 12,500 decode hits and 0 fallbacks (baseline evidence of
+        # the HC_MIX row), i.e. it does not break replay.
+        covers={"model_type": "qwen4_moe"},
+        parallel=_VENDOR_PARALLEL,
+        measured_ratio=1.0,
+        evidence=(
+            "baseline: the 213-launch-per-step Torch metadata chain (qsa_indexer.py's "
+            "_build_qsa_metadata_torch, 2 calls/step, plus the 12-op visible/counts prefix "
+            "repeated 9x in input_adapter._prepare_gbsa).  It is the arm R103 measured against: "
+            "this entry exists so --policy vendor_first is the A/B baseline and the rollback, "
+            "not so the capability can be called missing"
+        ),
+        delete_when="never - this is the baseline",
+    ),
 }
 
 __all__ = ["VENDOR_PROVIDERS"]

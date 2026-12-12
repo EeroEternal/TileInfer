@@ -18,13 +18,55 @@ for a gap.  This is the A/B baseline arm and the escape hatch; it must keep work
 replacement can always be compared against, and rolled back to, the vendor path.
 
 A capability neither side supplies becomes a required gap.
+
+Optional capabilities
+---------------------
+A manifest may also list ``optional_capabilities`` (currently only Qwen4's ``spec.mtp``).  The
+decision never selects one on its own, not even with ``allow_candidates``: ``allow_candidates``
+exists to bring up a *required* capability whose admission evidence is incomplete, and reusing
+it here would turn "bring up the candidate" into "silently switch speculative decoding on",
+which is exactly the ambiguity this mechanism removes.  An optional capability enters the plan
+only when the caller asks for it by name (``--opt-in spec.mtp`` / ``TILEINFER_OPT_IN``).
+Asking for something the declaration does not mark optional is an error, not a silent no-op:
+a typo must not produce a plan that says "MTP is on" while the service runs the vendor path.
+
+The selection itself is not a gap: a selected optional capability is a decision, so the plan
+stays servable.  That is the point of the split.  Its provider may still be
+``status="candidate"`` (the declaration is data; ``spec.mtp`` is a U-class feature whose TTFT
+cost keeps it out of the default set), and the plan id changes with the selection, so two
+plans that differ only in this decision can never be confused.
+
+Regions
+-------
+A **region** (``contracts/capabilities.REGION_CAPABILITIES``) is the coarse form of the same
+mechanism: one provider takes over a whole model path segment, so the operator capabilities and
+env-gated hooks inside it must give way.  The anchor capability of a region is optional in the
+declaration, so a region is selected exactly like ``spec.mtp`` - by an explicit opt-in, never by
+``tileinfer_first`` and never by ``--allow-candidates`` (a region provider that carries the
+``model_type`` cover that path keys on is rejected at declaration time).
+
+After the selection, :func:`_apply_region_coverage` records what the region owns: existing rows
+(including the vendor and the TileInfer operator rows) keep their provider name and gain
+``covered_by``, and covered capabilities that had no row get a *suppressed* row naming the vendor
+provider that would have served them, appended in ``CAPABILITIES`` order.  Nothing is deleted
+and nothing is renamed - ``tools/check_start_plan.py`` and the plan-id audit both depend on the
+row content staying recognisable - and with no region selected the list is returned unchanged.
+The exclusion itself is enforced by ``Plan.validate`` (not here), because a worker process only
+ever loads a plan file and never runs this function.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from dataclasses import replace
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from ..contracts.capabilities import Capability, parallel_supports
+from ..contracts.capabilities import (
+    CAPABILITIES,
+    Capability,
+    REGION_CAPABILITIES,
+    parallel_supports,
+    region_for_capability,
+)
 from ..contracts.gaps import Gap, GapReport
 from ..contracts.manifest import ModelManifest
 from ..contracts.plan import (
@@ -70,6 +112,19 @@ def _eligible_candidates(capability: Capability, manifest: ModelManifest, env: E
 
 
 POLICIES = ("vendor_first", "tileinfer_first")
+
+#: Environment variable a deployment uses to reproduce an opt-in decision in its children.
+#: ``tileinfer plan build --opt-in`` is the primary interface; the variable exists because
+#: ``autostart.activate`` recomputes the decision from the environment in the API-server
+#: process (children load the plan file), so the two must be expressible the same way.
+OPT_IN_ENV = "TILEINFER_OPT_IN"
+
+
+def split_opt_in(raw: Optional[str]) -> Tuple[str, ...]:
+    """Parse an opt-in list (``"spec.mtp"`` or ``"spec.mtp, mix.hc"``) deterministically."""
+    if not raw:
+        return ()
+    return tuple(dict.fromkeys(part for part in raw.replace(",", " ").split() if part))
 
 
 _MISSING = object()
@@ -195,6 +250,7 @@ def _select(
     env: Environment,
     policy: str,
     allow_candidates: bool = False,
+    opt_in: Sequence[str] = (),
 ) -> Tuple[List[Selection], List[Gap]]:
     selections: List[Selection] = []
     gaps: List[Gap] = []
@@ -216,7 +272,13 @@ def _select(
         # capability; where it does not (Nemotron's non-gated MoE) a candidate may still take
         # over, which is the entire point of an explicit bring-up.
         vendor_is_usable = vendor_covers(capability, manifest)
-        if allow_candidates and (policy != "vendor_first" or not vendor_is_usable):
+        # ``ours is None``: a **validated default** is never displaced by an explicit candidate
+        # bring-up.  ``allow_candidates`` exists to try a declaration that has no admission
+        # evidence yet, not to demote one that has; two providers can share a capability (Qwen4's
+        # step.prep.qsa has a default *and* an opt-in candidate), and without this the bring-up
+        # flag would keep swapping the validated one out for whichever candidate sorts first --
+        # in the start script, which always passes ``--allow-candidates``, that is every start.
+        if allow_candidates and ours is None and (policy != "vendor_first" or not vendor_is_usable):
             # A candidate with a model-type cover replaces the vendor even when the vendor
             # advertises the capability: the vendor's generic MoE does not cover Nemotron's
             # non-gated relu2 expert MLP.  This is bring-up only and still writes a required gap.
@@ -365,7 +427,152 @@ def _select(
                 candidates=[provider.name for provider in candidates],
             )
         )
+
+    # Opt-in (optional) capabilities: declared in ``manifest.optional_capabilities`` and
+    # selected only when the caller names them.  Not a gap when absent: a plan without
+    # speculative decoding is a valid deployment, which is the whole reason the capability is
+    # optional rather than required.
+    for cap_name in manifest.optional_capabilities:
+        if cap_name not in opt_in:
+            continue
+        capability = Capability(cap_name)
+        vendor = vendor_provider(capability)
+        # An explicit request may select a *candidate*: the request is the bring-up.  Without
+        # this a candidate optional capability could never be planned at all, and the
+        # declaration's only reachable state would be "never selected".
+        pool: List[Any] = list(global_providers(capability))
+        if manifest.model_impl:
+            pool.extend(route_providers(capability))
+        pool.extend(candidate_providers(capability))
+        ours = _pick_provider(pool, manifest, env)
+        if ours is not None and ours.scope == "model" and not manifest.model_impl:
+            ours = None
+        # ``vendor_first`` still wins where the vendor really serves the capability (the A/B
+        # baseline has to stay one flag away); where it does not - today there is no vendor
+        # entry for ``spec.mtp`` at all - the opt-in selects ours, because otherwise an
+        # explicit "I want this capability" would be silently ignored under a valid policy.
+        order = ("vendor", "tileinfer") if policy == "vendor_first" else ("tileinfer", "vendor")
+        chosen: Optional[Selection] = None
+        for source in order:
+            if (
+                source == "vendor"
+                and env.has_vendor
+                and vendor is not None
+                and _covers(vendor, manifest)
+                and _parallel_ok(vendor, env)
+            ):
+                chosen = Selection(
+                    capability=capability.value,
+                    provider=vendor.name,
+                    impl=vendor.impl,
+                    reason=f"{policy}: explicit opt-in, vendor baseline chosen",
+                    source="vendor",
+                    graphable=vendor.graphable,
+                )
+                break
+            if (
+                source == "tileinfer"
+                and ours is not None
+                and _covers(ours, manifest)
+                and _parallel_ok(ours, env)
+            ):
+                chosen = Selection(
+                    capability=capability.value,
+                    provider=ours.name,
+                    impl=ours.impl,
+                    reason=(
+                        f"explicit opt-in: {ours.name} is a "
+                        f"{ours.status} declaration for an optional capability; the plan is "
+                        "servable because the operator asked for it, and "
+                        f"u_class={bool(getattr(ours, 'u_class', False))} is recorded on the "
+                        "declaration"
+                    ),
+                    source="tileinfer",
+                    graphable=ours.graphable,
+                )
+                break
+        if chosen is not None:
+            selections.append(chosen)
+            continue
+        # Asking for a capability nothing implements is the operator's error, and it must be
+        # loud: silently dropping it would produce a "plan says yes, service says no" start.
+        gaps.append(
+            Gap(
+                capability=capability.value,
+                required=True,
+                reason=(
+                    f"explicitly opted in ({OPT_IN_ENV} / --opt-in) but no provider covers "
+                    f"this declaration under parallel={list(env.parallel_axes())}"
+                ),
+                candidates=[provider.name for provider in pool],
+            )
+        )
     return selections, gaps
+
+
+def _apply_region_coverage(
+    selections: List[Selection], policy: str
+) -> List[Selection]:
+    """Record what a selected region owns; never rename a provider.
+
+    A region (``contracts/capabilities.REGION_CAPABILITIES``) is one row that takes over a
+    whole path segment.  The operator capabilities inside it must be *recorded* as suppressed -
+    not deleted, and not renamed to the owner:
+
+    * an existing row keeps its provider and ``impl`` and gains ``covered_by=<owner>``.  Keeping
+      the name is load-bearing (review R5): ``tools/check_start_plan.py`` requires
+      ``mix.hc -> tileinfer.qwen4_hc_mix`` to be present and non-vendor, and rewriting it to
+      the region owner makes the first region plan unstartable;
+    * a covered capability with **no** row at all gets an appended suppressed row naming the
+      vendor provider (the implementation that would have served it), in ``CAPABILITIES``
+      order so two builds of one decision produce the same list (and the same content-addressed
+      id);
+    * a covered capability with no provider anywhere (``moe.init`` / ``moe.finalize`` are
+      installed only by their env-gated bring-up hook) gets no row: there is nothing to
+      suppress in the plan, and the hook claim is what shadows it (``bridge/compat_hooks``).
+
+    The rows are ``vendor``-sourced when appended and unchanged otherwise, so this pass never
+    adds an ``impl_table`` access point or a non-vendor selection on its own.
+    """
+    owners = [
+        (owner, REGION_CAPABILITIES[region_for_capability(owner.capability)])
+        for owner in selections
+        if region_for_capability(owner.capability)
+    ]
+    if not owners:
+        return selections
+    rows = list(selections)
+    index = {row.capability: position for position, row in enumerate(rows)}
+    for owner, covered in owners:
+        names = {capability.value for capability in covered}
+        for capability in CAPABILITIES:
+            if capability.value not in names:
+                continue
+            position = index.get(capability.value)
+            if position is not None:
+                row = rows[position]
+                if row.provider != owner.provider and not row.covered_by:
+                    rows[position] = replace(row, covered_by=owner.provider)
+                continue
+            vendor = vendor_provider(capability)
+            if vendor is None:
+                continue
+            rows.append(
+                Selection(
+                    capability=capability.value,
+                    provider=vendor.name,
+                    impl=vendor.impl,
+                    reason=(
+                        f"{policy}: suppressed by region {region_for_capability(owner.capability)} "
+                        f"({capability.value} is owned by {owner.provider})"
+                    ),
+                    source="vendor",
+                    graphable=vendor.graphable,
+                    covered_by=owner.provider,
+                )
+            )
+            index[capability.value] = len(rows) - 1
+    return rows
 
 
 def decide(
@@ -373,16 +580,36 @@ def decide(
     env: Environment,
     policy: str = "tileinfer_first",
     allow_candidates: bool = False,
+    opt_in: Sequence[str] = (),
 ) -> Tuple[Plan, GapReport]:
     """Compute the plan and the gap report from one declaration.
 
     ``allow_candidates`` is for an explicit bring-up run.  It selects declared candidates
     into the plan (so the v3 ``impl_table`` can install them) but keeps the gap required and
     ``Plan.servable`` false; the bridge still refuses unless its own bring-up override is set.
+
+    ``opt_in`` names optional capabilities (``manifest.optional_capabilities``) the caller
+    wants in the plan.  It is a separate parameter on purpose: ``allow_candidates`` must not be
+    able to switch a performance feature on, and an opt-in request must not be able to demote
+    a validated default.  An unknown name raises - a typo must fail at plan build time.
     """
     if policy not in POLICIES:
         raise ValueError(f"unknown policy {policy!r}; known: {POLICIES}")
-    selections, gaps = _select(manifest, env, policy, allow_candidates=allow_candidates)
+    requested = tuple(dict.fromkeys(str(name) for name in opt_in))
+    unknown = sorted(set(requested) - set(manifest.optional_capabilities))
+    if unknown:
+        raise ValueError(
+            f"unknown opt-in capabilities {unknown} for {manifest.name}; it declares "
+            f"optional_capabilities={list(manifest.optional_capabilities)}"
+        )
+    selections, gaps = _select(
+        manifest, env, policy, allow_candidates=allow_candidates, opt_in=requested
+    )
+    # A region row takes over a whole segment: record the rows it suppresses (coverage), so
+    # ``Plan.validate`` can refuse "one capability, two implementations" and the installer can
+    # skip them.  With no region selected this is the identity function - the off path stays
+    # byte-for-byte what it was.
+    selections = _apply_region_coverage(selections, policy)
 
     # Route-O models ship their own model class, so the layer owns their sharding
     # correctness.  A declaration that has only been validated single-card must not be
@@ -455,6 +682,10 @@ def decide(
         for selection in selections:
             if selection.source == "vendor":
                 continue
+            if selection.covered_by:
+                # Suppressed by a region: the row is in the plan as a record, the installer
+                # skips it, so it must not claim an ``impl_bind`` mechanism either.
+                continue
             spec = find_provider(selection.provider)
             if spec is None:
                 continue
@@ -477,6 +708,25 @@ def decide(
         pass
     mechanisms = list(dict.fromkeys(mechanisms))
 
+    # Audit metadata only (the selection itself is in the plan id): a reader must be able to
+    # tell "this plan carries an opt-in decision" from the plan file, and which capability it
+    # was.  Instrumentation is excluded from ``compute_id``, so this cannot churn an id.
+    #
+    # ``policy`` and ``allow_candidates`` are recorded for the same reason on the *input*
+    # side: ``autostart`` must be able to replay the decision a plan file records (it has no
+    # env spelling for ``--allow-candidates``), and an operator reading the file has to see
+    # which policy produced it.  They are audit metadata, not identity.
+    instrumentation: Dict[str, Any] = {
+        "graph_counters": True,
+        "metrics_path": "/tmp/tileinfer-v3-metrics.json",
+        "dump_every_decode_steps": 500,
+        "policy": policy,
+        "allow_candidates": bool(allow_candidates),
+    }
+    selected_opt_in = [s.capability for s in selections if s.capability in set(requested)]
+    if selected_opt_in:
+        instrumentation["opt_in"] = selected_opt_in
+
     plan = Plan(
         model=ModelRef(
             name=manifest.name,
@@ -492,12 +742,7 @@ def decide(
         ),
         selections=selections,
         access_points=access,
-        instrumentation={
-            "graph_counters": True,
-            "metrics_path": "/tmp/tileinfer-v3-metrics.json",
-            "dump_every_decode_steps": 500,
-        },
-        fallback_policy="forbid",
+        instrumentation=instrumentation,        fallback_policy="forbid",
         model_impl=manifest.model_impl,
         config_impl=manifest.config_impl,
         reasoning_parser=manifest.reasoning_parser,
@@ -525,6 +770,8 @@ def decide(
             + (f"; blocked: {model_parallel_reason}" if model_parallel_reason else ""),
             "the layer selects implementations; it does not own platform/worker/KV/graph",
             f"allow_candidates={bool(allow_candidates)}",
+            f"optional={list(manifest.optional_capabilities)}",
+            f"opt_in={list(selected_opt_in)}",
         ],
     )
     return plan, report

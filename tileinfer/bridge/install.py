@@ -36,6 +36,7 @@ import threading
 from typing import Any, Dict, Optional
 
 from ..contracts.plan import Plan
+from ..contracts.capabilities import REGION_CAPABILITIES, REGION_HOOKS, region_for_capability
 from . import metrics, seams
 
 logger = logging.getLogger("tileinfer.bridge")
@@ -55,6 +56,95 @@ PHASE_PATH_ENV = "TILEINFER_PHASE_PATH"
 PHASE_DEFAULT_PATH = "/tmp/tileinfer-phase.json"
 _AUDIT_OFF = {"", "0", "false", "off", "no"}
 _AUDIT_DEFAULT = {"1", "true", "on", "yes"}
+
+
+class RegionInstallError(RuntimeError):
+    """A plan claims a whole region and the region could not be installed.
+
+    Deliberately an exception and not a ``False`` return: when a plan says "our implementation
+    owns this layer", a failed install that lets the process continue serves the vendor layer
+    while every artefact says otherwise - the "plan lies" failure (review R3,
+    ``docs/project-structure.md`` §2 "已纳管但必需适配无法满足则拒绝启动",
+    ``docs/acceptance.md`` §214 "静默回退次数稳态为 0").  ``install()`` re-raises it instead of
+    swallowing it like every other failure.
+    """
+
+
+def _region_claims(plan: Optional[Plan]) -> Dict[str, str]:
+    """What a region in ``plan`` owns, as ``{capability-or-hook: owner}``.
+
+    Derived from the plan on every call (no process-level claim table: a second global is how
+    the v1 design leaked state between the API server and the workers).
+
+    * a suppressed row (``covered_by`` set) claims its capability for the owner;
+    * a region owner row claims **every** capability in
+      ``REGION_CAPABILITIES[region]``, not only the ones that happen to have a row.  A covered
+      capability with no provider anywhere (``moe.init`` / ``moe.finalize`` / ``moe.down``) has
+      no row that could carry ``covered_by``, and its env-gated bring-up hook is the *only*
+      install path left; claiming the whole set is what shadows it.  Deriving claims from rows
+      alone left those three installable inside a region run - the double replacement of one
+      weight region (review B-F2);
+    * a region owner row additionally claims the hooks the region covers that have no
+      capability name (``contracts/capabilities.REGION_HOOKS``).  Hooks that *do* have one are
+      shadowed through the capability claim, so the two lists cannot drift apart.
+
+    ``setdefault`` keeps the first writer, so an explicit ``covered_by`` row keeps its own owner
+    if it ever disagrees with the owner row's provider; the covered set is the fallback.
+    """
+    if plan is None:
+        return {}
+    selections = list(getattr(plan, "selections", ()) or ())
+    claims: Dict[str, str] = {}
+    for selection in selections:
+        owner = str(getattr(selection, "covered_by", "") or "")
+        if owner:
+            claims.setdefault(str(selection.capability), owner)
+    for selection in selections:
+        region = region_for_capability(str(selection.capability))
+        if not region:
+            continue
+        provider = str(selection.provider)
+        for capability in REGION_CAPABILITIES.get(region, ()):
+            claims.setdefault(str(capability.value), provider)
+        for hook in REGION_HOOKS.get(region, ()):
+            claims.setdefault(str(hook), provider)
+    return claims
+
+
+def _refuse_region_failure(plan: Plan, report: Dict[str, Any]) -> None:
+    """Raise when the plan selects a region and the ``impl_table`` seam did not install.
+
+    Only the region case is fail-closed here.  An operator-level provider that fails still
+    leaves a correct vendor path for *that operator*, which is the documented behaviour; a
+    region that fails leaves the whole layer on the vendor path while the plan says otherwise,
+    which is a different class of lie.
+    """
+    regions = [
+        selection
+        for selection in getattr(plan, "selections", ()) or ()
+        if region_for_capability(str(selection.capability))
+    ]
+    if not regions:
+        return
+    row = next(
+        (seam for seam in report.get("seams", ()) if seam.get("name") == "impl_table"), None
+    )
+    if row is not None and row.get("ok"):
+        return
+    detail = (row or {}).get("detail") or "impl_table seam was not installed"
+    names = ", ".join(f"{s.capability}->{s.provider}" for s in regions)
+    logger.error(
+        "TileInfer v3 bridge: plan %s selects region(s) %s but the implementation install "
+        "failed (%s); refusing to start on the vendor path",
+        plan.plan_id,
+        names,
+        detail,
+    )
+    raise RegionInstallError(
+        f"plan {plan.plan_id} selects region {names} but the impl_table install failed "
+        f"({detail}); refusing to start on the vendor path "
+        f"(docs/project-structure.md §2: 已纳管但必需适配无法满足则拒绝启动)"
+    )
 
 
 def _audit_path() -> Optional[str]:
@@ -140,6 +230,39 @@ def install() -> bool:
     present yet: the plan is produced later, inside ``EngineArgs.create_model_config``.
     """
     global _INSTALLED
+    # Measurement-only, default off: per-step host-CPU vs device-span decomposition of
+    # ``NPUModelRunner.execute_model`` (does ``wk.exec`` measure work or a device wait?).
+    # Deliberately *before* the V3 gate, because the comparison arm is ``TILEINFER_V3=0``.
+    # Its own env var; unset means the module is never imported, so a normal run is unchanged
+    # (tests/test_bridge_exec_decomp).
+    if os.environ.get("TILEINFER_EXEC_DECOMP", "").strip():
+        try:
+            from . import exec_decomp
+
+            _STATUS["exec_decomp"] = exec_decomp.install()
+        except Exception as exc:  # noqa: BLE001 - a probe must not break startup
+            _STATUS["exec_decomp"] = {"installed": False,
+                                      "reason": f"{type(exc).__name__}: {exc}"}
+    # Measurement-only, and deliberately *before* the gate: the arm whose collective count has
+    # to be measured is the one where the bridge is otherwise off (``TILEINFER_V3=0``), and that
+    # arm returns at the end of this block.  The switch is its own env var; with it unset
+    # nothing here is imported, so a normal run is unchanged (tests/test_bridge_collective_count).
+    try:
+        from . import coll_count
+
+        if coll_count.requested():
+            metrics_path = os.environ.get("TILEINFER_METRICS_PATH", "").strip()
+            if metrics_path and metrics.path() is None:
+                metrics.configure(metrics_path)
+            _STATUS["collectives"] = coll_count.install()
+            # A measurement session may also want the read-only host timeline, which the
+            # bring-up pass below (and therefore a V3=0 arm) never reaches.
+            if os.environ.get("TILEINFER_STEP_TIMELINE", "").strip():
+                from .compat_hooks import install_compat_hook
+
+                _STATUS["step_timeline"] = install_compat_hook("qwen4_step_timeline").extra
+    except Exception as exc:  # noqa: BLE001 - a diagnostic must not break startup
+        _STATUS["collectives"] = {"installed": False, "reason": f"{type(exc).__name__}: {exc}"}
     if os.environ.get(DISABLE_ENV, "1").strip().lower() in {"0", "false", "off", "no"}:
         _STATUS.update(installed=False, skipped=f"{DISABLE_ENV} disables the bridge")
         logger.info("TileInfer v3 bridge: disabled by %s", DISABLE_ENV)
@@ -156,8 +279,40 @@ def install() -> bool:
 
             _STATUS["autostart"] = autostart.arm()
 
+            # The plan is read *before* the bring-up pass: the pass has to know which hooks a
+            # region already owns, otherwise it installs them first and the region can never
+            # take them back (claims are derived from the plan, never from a process global).
             plan, source = _load_plan()
             _STATUS["plan_source"] = source
+            claims = _region_claims(plan)
+
+            # Env-gated bring-up hooks are installed here, not only inside ``apply_plan``: the
+            # default Qwen4 plan is all-vendor, and ``autostart.activate`` returns before
+            # ``apply_plan`` for it, so a pass that lived only there ran in *no* process and
+            # the cann-sig adapter was never armed (R28 §1 环2).  Unconditional and fail-open;
+            # the call in ``apply_plan`` is kept (and idempotent) so a plan's own seams still
+            # run first for plans that do inject.
+            try:
+                from .compat_hooks import install_bringup_hooks
+
+                _STATUS["bringup"] = install_bringup_hooks(claims=claims)
+            except Exception as exc:  # noqa: BLE001 - a bring-up patch must not break startup
+                _STATUS["bringup"] = {"error": f"{type(exc).__name__}: {exc}"}
+
+            # Checkpoint-compat shim for the MTP draft of pre-rename Qwen4 checkpoints.  It is
+            # not a plan seam (it changes no kernel and no vendor decision) and it is strictly
+            # conditioned, so it is installed here, before any plan is *applied*: the draft
+            # config is built inside ``EngineArgs.create_engine_config`` for *any* plan.
+            try:
+                from . import qwen4_mtp_compat
+
+                _STATUS["mtp_compat"] = qwen4_mtp_compat.install()
+            except Exception as exc:  # noqa: BLE001 - a config shim must not break startup
+                _STATUS["mtp_compat"] = {
+                    "installed": False,
+                    "reason": f"{type(exc).__name__}: {exc}",
+                }
+
             if plan is None:
                 _STATUS["skipped"] = source
                 logger.info(
@@ -167,6 +322,13 @@ def install() -> bool:
                 )
                 return False
             return apply_plan(plan, source=source, axes=_plan_axes(plan))
+        except RegionInstallError:
+            # The one failure that must not be downgraded to "vendor path continues": the plan
+            # says the layer is ours, so a half-install would serve a different model from the
+            # one the plan describes.  Re-raised before the ``TILEINFER_BRIDGE_STRICT`` check
+            # on purpose - correctness must not depend on an environment variable.
+            _STATUS["skipped"] = "region install failed (refusing to start)"
+            raise
         except Exception as exc:  # entry points must never raise: upstream catches imports only
             _STATUS["skipped"] = f"{type(exc).__name__}: {exc}"
             logger.exception("TileInfer v3 bridge failed to install; vendor path continues")
@@ -265,16 +427,20 @@ def apply_plan(plan: Plan, *, source: str, axes=None) -> bool:
     # reads it and still keeps the normal (no marker) path fail-closed.
     report = seams.install_all(plan)
     _STATUS["seams"] = report["seams"]
+    # Fail closed *before* anything else runs when a region was selected and its install
+    # failed: see ``_refuse_region_failure`` / ``RegionInstallError``.
+    _refuse_region_failure(plan, report)
 
     # Env-gated bring-up features (moe.down, gbsa compress/store) are enabled by *their own*
     # switch, not by a plan selection: the default Qwen4 plan is all-vendor and does not even
     # carry the impl_table access point, so before this pass existed the env var had no effect
     # and produced no signal.  A failure here must not fail the install (the vendor path is
-    # correct); it is surfaced by the self-report directly below.
+    # correct); it is surfaced by the self-report directly below.  ``claims`` is what stops the
+    # pass from installing a hook a region already owns (review B-F2).
     try:
         from .compat_hooks import install_bringup_hooks
 
-        _STATUS["bringup"] = install_bringup_hooks()
+        _STATUS["bringup"] = install_bringup_hooks(claims=_region_claims(plan))
     except Exception as exc:  # noqa: BLE001 - a bring-up patch must not break startup
         _STATUS["bringup"] = {"error": f"{type(exc).__name__}: {exc}"}
 
@@ -338,6 +504,7 @@ def uninstall() -> None:
             delattr(NPUPlatform, "_tileinfer_attn_hooked")
     except Exception:
         pass
+        pass
     _INSTALLED = False
     _STATUS["installed"] = False
     _STATUS["skipped"] = "uninstalled"
@@ -351,4 +518,12 @@ def status() -> Dict[str, Any]:
     return data
 
 
-__all__ = ["install", "uninstall", "status", "ENTRY_POINT", "PLAN_ENV", "DISABLE_ENV"]
+__all__ = [
+    "install",
+    "uninstall",
+    "status",
+    "RegionInstallError",
+    "ENTRY_POINT",
+    "PLAN_ENV",
+    "DISABLE_ENV",
+]

@@ -182,11 +182,19 @@ route-O / candidate 四类来源；`decide`、`doctor`、`impl_table` 都通过
 
 | 字段 | 值 | 作用 |
 |---|---|---|
-| `status` | `default` / `candidate` | `candidate` 只能经 `allow_candidates` 的 bring-up 进入计划，计划仍 `servable=false` |
+| `status` | `default` / `candidate` | `candidate` 只能经 `allow_candidates` 的 bring-up 进入计划，计划仍 `servable=false`（**例外见下**：可选能力的显式 opt-in） |
 | `scope` | `global` / `model` | `model` 只在声明了 `model_impl` 的模型内生效，避免 short-conv 误选 Qwen 的 GDN |
 | `install_actions` | `impl_bind` / `vendor_patch` / `model_call` | 声明实际安装动作；旧 `install` / `install_actor` 仅用于兼容，新 provider 必须用 actions |
 | `graph_safe` | `bool` | 已实测图捕获/replay/无 host 同步，而不仅是“形状上可图” |
 | `evidence_level` | `candidate` / `cpu` / `device-c1..c4` / `verified` | 机器可读的证据成熟度，和自由文本 `evidence` 分开 |
+| `u_class` | `bool` | **U 档**：性能特性、输出非逐位（`False` = W 档，门禁是 `torch.equal`/ULP）。U 档必须把差异量化写进 `evidence`（如 ΔPPL）并给一键回滚；它**不能**在没有该量化数字时升 `default`。今天只有 `tileinfer.qwen4_mtp` 是 `True` |
+
+**可选能力（第一个是 `spec.mtp`）**：manifest 可以把一条能力放进 `optional_capabilities`
+而不是 `required_capabilities`。没有它的计划仍然 `servable=true`；它只在
+`plan build --opt-in <cap>`（或 `TILEINFER_OPT_IN`）时被选中，`--allow-candidates` 选不动它。
+选中一个 `status="candidate"` 的可选 provider **不会**让计划变成 `servable=false`：opt-in 本身
+就是准入动作，而该能力声明的 `u_class`/`evidence` 和回滚开关是它的准入证据。这是
+"`candidate` ⇒ `servable=false`"的唯一例外，写在这里以免下一轮把它当成 bug 修掉。
 
 `install_impl_table()` 不再硬编码 `tileinfer.short_conv`：它按 `install_actions` 执行
 `impl_bind` / `vendor_patch` / `model_call`，不再维护 `PROVIDER_BINDERS` 这种第二张表。

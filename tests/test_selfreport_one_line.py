@@ -24,9 +24,21 @@ FEATURES = (
     "hc_mix",
     "gbsa_compress",
     "gbsa_store",
+    "gbsa_compress_store",
+    "gbsa_union",
     "moe_down",
     "hc_combine",
     "sampler_topk",
+    "step_prep",
+    "meta_fuse",
+    "moe_expert_hit",
+    "moe_probe",
+    "host_attr",
+    "mtp_compat",
+    "shm_no_spin",
+    "element_waste",
+    "indexer_bypass",
+    "compress_skip",
 )
 
 _MISSING_REASON = (
@@ -68,7 +80,12 @@ def test_one_line_names_every_feature_and_flags_the_missing_one() -> None:
     columns = re.findall(
         r"(\w+)=(installed|requested-but-not-installed|not-requested|missing)\(", line
     )
-    assert [name for name, _ in columns] == list(FEATURES), columns
+    # Order is the report's contract (``feature_states()`` add() order, KNOWN_FEATURES fills the
+    # tail), but this test's fixture only carries a handful of rows; the order invariant itself is
+    # asserted against the live code below.  Here: no duplicates, and exactly the contracted set.
+    names = [name for name, _ in columns]
+    assert len(names) == len(set(names)), columns
+    assert set(names) == set(FEATURES), columns
 
     # status words: installed vs requested-but-not-installed vs not-requested
     assert "hc_mix=installed(mode=g2)" in line
@@ -86,7 +103,8 @@ def test_requested_but_not_installed_still_gets_its_own_warning(monkeypatch, cap
 
     rows = selfreport.log_feature_report(stream=False, pid=4321, rank=2)
 
-    assert [r["feature"] for r in rows] == list(FEATURES)
+    # feature_states is stubbed with the fixture, so the set is what matters here.
+    assert set(r["feature"] for r in rows) == {r["feature"] for r in _report_rows()}
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1, [r.getMessage() for r in caplog.records]
     text = warnings[0].getMessage()

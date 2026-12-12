@@ -21,7 +21,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .capabilities import CAPABILITIES, Capability, normalize_parallel
+from .capabilities import CAPABILITIES, REGION_ANCHORS, Capability, normalize_parallel
 
 MANIFEST_SCHEMA_VERSION = 1
 
@@ -269,6 +269,18 @@ class ModelManifest:
     quantization: str = "none"
     kv: Dict[str, Any] = field(default_factory=dict)
     required_capabilities: Tuple[str, ...] = ()
+    #: Capabilities the checkpoint *can* serve but does not *need*: selecting one is a
+    #: performance decision, not a servability decision.  ``resolve.decide`` never selects
+    #: these on its own (not even under ``--allow-candidates``, which exists to bring up a
+    #: *required* capability); a plan only contains one when the caller asks for it by name
+    #: (``tileinfer plan build --opt-in spec.mtp`` / ``TILEINFER_OPT_IN``), and the absence of
+    #: one is not a gap.  Disjoint from ``required_capabilities``: a capability is either
+    #: needed or optional, never both.
+    #:
+    #: This is the plan-expressible form of "off by default": the feature is switched on by a
+    #: content-addressed plan file rather than by an ``EXTRA_VLLM_ARGS`` string only the shell
+    #: knows about, so a later reader can tell from the plan what the service ran.
+    optional_capabilities: Tuple[str, ...] = ()
     benchmark: Dict[str, Any] = field(default_factory=dict)
     #: Dotted module path of the model implementation this repository supplies when the
     #: vendor has no architecture for it (``register_config`` / ``register_models`` actors).
@@ -371,6 +383,22 @@ class ModelManifest:
             raise ValueError(f"manifest requires unknown capabilities {unknown_caps}")
         if not caps:
             raise ValueError("a manifest must declare at least one required capability")
+        # Optional capabilities are a subset of the closed vocabulary, must not repeat, and
+        # must not also be required: ``resolve.decide`` iterates the two lists separately, so
+        # an overlap would decide the same capability twice (``Plan.validate`` would then
+        # refuse the plan with a much less useful message).
+        optional = tuple(self.optional_capabilities)
+        unknown_optional = sorted(set(optional) - valid)
+        if unknown_optional:
+            raise ValueError(f"manifest declares unknown optional capabilities {unknown_optional}")
+        if len(set(optional)) != len(optional):
+            raise ValueError("a manifest lists an optional capability twice")
+        overlap = sorted(set(optional) & caps)
+        if overlap:
+            raise ValueError(
+                f"capabilities {overlap} are both required and optional; a capability is one or "
+                "the other"
+            )
         if self.quantization not in {"none", "fp8", "fp4", "w4a8"}:
             raise ValueError(f"unknown quantization scheme {self.quantization!r}")
         if self.benchmark:
@@ -413,6 +441,20 @@ class ModelManifest:
         # must not change a content-addressed plan id (and therefore the plan itself).
         data.pop("support", None)
         data.pop("hooks", None)
+        # A **region anchor** capability (``capabilities.REGION_CAPABILITIES``) is an opt-in
+        # switch, not model identity.  Declaring one only says "this model *may* hand the whole
+        # layer to a region"; when nothing opts in it selects no row, and when something does,
+        # every row the region produces is in ``Plan.selections`` and therefore already in the
+        # plan id.  Excluding it here is what lets a declaration learn a region without
+        # churning the pinned id (``9126628fda14f7e5``): "default off means the id does not
+        # move" (``docs/development-rules.md`` §0), and the decision - not the declaration - is
+        # what changes when a region is selected.
+        optional = [cap for cap in data.get("optional_capabilities", ())
+                    if cap not in REGION_ANCHORS]
+        if optional:
+            data["optional_capabilities"] = optional
+        else:
+            data.pop("optional_capabilities", None)
         payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
         import hashlib
 
@@ -446,6 +488,12 @@ class ModelManifest:
         }
         if self.config_impl:
             data["config_impl"] = self.config_impl
+        # Omit the empty default so a declaration without optional capabilities keeps its old
+        # byte-identical shape (and plan id).  A non-empty list *is* part of the model's
+        # identity: it changes what a plan can select, so two declarations that differ only
+        # here must not share a fingerprint.
+        if self.optional_capabilities:
+            data["optional_capabilities"] = list(self.optional_capabilities)
         # Omit the default so a vendor-served / single-card declaration keeps its old
         # byte-identical shape (and plan id); a sharded claim is part of the model identity.
         if self.parallel != ("single",):

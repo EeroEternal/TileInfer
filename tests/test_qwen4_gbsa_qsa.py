@@ -6,6 +6,7 @@ No device: the kernel itself is verified bitwise on hardware by `raw/P2_B1_g2_bi
 from __future__ import annotations
 
 import inspect
+import logging
 
 import pytest
 import torch
@@ -194,30 +195,163 @@ def test_gate_pcp_uses_the_original_grid() -> None:
     assert qwen4_gbsa._COUNTERS["fallback_pcp"] == 1
 
 
-def test_g2_is_enabled_by_default_and_env_can_disable(monkeypatch) -> None:
-    env = "TILEINFER_QWEN4_GBSA_COMPRESS"
-    monkeypatch.delenv(env, raising=False)
+def test_gate_falls_back_above_the_g2_request_ceiling(monkeypatch, caplog) -> None:
+    # G2_SEARCH_STEPS = 12 -> the locator addresses at most 2**12 = 4096 requests.  R30 proved
+    # the rows bitwise but never the ceiling; 4097 must take the vendor path, and say so once.
+    calls = {"orig": 0, "op": 0}
+
+    def orig(*args, **kwargs):
+        calls["orig"] += 1
+        return ("orig", args[0].shape)
+
+    def fake_op(*args):
+        calls["op"] += 1
+
     qwen4_gbsa.reset_for_tests()
-    assert qwen4_gbsa.configure_from_env()["enabled"] is True
-    monkeypatch.setenv(env, "0")
-    qwen4_gbsa.reset_for_tests()
-    assert qwen4_gbsa.configure_from_env()["enabled"] is False
+    qwen4_gbsa._MODE = "g2"
+    monkeypatch.setattr(qwen4_gbsa, "_OP", fake_op)
+    wrapper = qwen4_gbsa._make_wrapper(orig)
+    tok = torch.zeros(8, 1, 128, dtype=torch.bfloat16)
+    qsl = torch.zeros(4098, dtype=torch.int32)          # num_requests = 4097
+    for _ in range(2):
+        out = wrapper(tok, None, torch.zeros(4), torch.zeros(2, 1, 128),
+                      torch.zeros(8, dtype=torch.int32), qsl,
+                      torch.zeros(8), torch.zeros(8), 4, torch.zeros(1),
+                      norm_weight=torch.zeros(128), rotary_cache=torch.zeros(8, 64),
+                      compressed_cache=torch.zeros(4, 16, 1, 128))
+        assert out[0] == "orig"
+    assert calls == {"orig": 2, "op": 0}
+    assert qwen4_gbsa._COUNTERS["fallback_num_requests"] == 2
+    # The reason must quote the live threshold, not a literal: with G2_SEARCH_STEPS=13 it
+    # becomes ``num_requests>8192`` without touching the wrapper (R36 §6.1).
+    assert qwen4_gbsa._COUNTERS["fallback_reason"] == \
+        f"num_requests>{qwen4_gbsa.MAX_G2_REQUESTS}"
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "4097" in warnings[0].getMessage()
 
 
-def test_install_is_fail_closed_when_disabled(monkeypatch) -> None:
-    monkeypatch.setenv("TILEINFER_QWEN4_GBSA_COMPRESS", "0")
+def test_gate_uses_g2_at_the_request_ceiling(monkeypatch) -> None:
+    # 4096 is still addressable: the boundary itself must not fall back.  The row count is kept
+    # above the R38 row floor so this case isolates the *request* ceiling (otherwise the row
+    # gate would answer first and the test would prove nothing).
+    calls = {"orig": 0, "op": 0}
+
+    def orig(*args, **kwargs):
+        calls["orig"] += 1
+
+    def fake_op(*args):
+        calls["op"] += 1
+
+    rows = qwen4_gbsa.G2_MIN_ROWS + 8
     qwen4_gbsa.reset_for_tests()
-    status = qwen4_gbsa.install()
-    assert status["installed"] is False
-    assert "disabled" in status["reason"]
+    qwen4_gbsa._MODE = "g2"
+    monkeypatch.setattr(qwen4_gbsa, "_OP", fake_op)
+    wrapper = qwen4_gbsa._make_wrapper(orig)
+    tok = torch.zeros(rows, 1, 128, dtype=torch.bfloat16)
+    qsl = torch.zeros(4097, dtype=torch.int32)          # num_requests = 4096
+    wrapper(tok, None, torch.zeros(4), torch.zeros(2, 1, 128),
+            torch.zeros(rows, dtype=torch.int32), qsl,
+            torch.zeros(rows), torch.zeros(rows), 4, torch.zeros(1),
+            norm_weight=torch.zeros(128), rotary_cache=torch.zeros(8, 64),
+            compressed_cache=torch.zeros(4, 16, 1, 128))
+    assert calls == {"orig": 0, "op": 1}
+    assert qwen4_gbsa._COUNTERS["fallback_num_requests"] == 0
+    assert qwen4_gbsa._COUNTERS["fallback_rows"] == 0
+    assert qwen4_gbsa._COUNTERS["fallback_reason"] == ""
+
+
+# --------------------------------------------------------------------------- #
+# R38: the row floor (G2 only pays off above a measured row count)
+# --------------------------------------------------------------------------- #
+def _fused_call(wrapper, rows: int, num_requests: int = 4):
+    """One fused-path call whose ``token_to_req`` has ``rows`` entries."""
+    qsl = torch.zeros(num_requests + 1, dtype=torch.int32)
+    return wrapper(torch.zeros(rows, 1, 128, dtype=torch.bfloat16), None,
+                   torch.zeros(4), torch.zeros(2, 1, 128),
+                   torch.zeros(rows, dtype=torch.int32), qsl,
+                   torch.zeros(rows), torch.zeros(rows), 4, torch.zeros(1),
+                   norm_weight=torch.zeros(128), rotary_cache=torch.zeros(8, 64),
+                   compressed_cache=torch.zeros(4, 16, 1, 128))
+
+
+def test_gate_falls_back_below_the_row_floor(monkeypatch, caplog) -> None:
+    # R38 device scan: at rows <= 256 the G2 prefix launch costs more than the rows it saves
+    # (0.87x at 64 rows, 0.90x eager), which is why R35 saw TPOT +1.1% while compressing.
+    calls = {"orig": [], "op": []}
+
+    def orig(*args, **kwargs):
+        calls["orig"].append(args[0].shape[0])
+        return ("orig", args[0].shape[0])
+
+    def fake_op(*args):
+        calls["op"].append(args[-3])
+
+    qwen4_gbsa.reset_for_tests()
+    qwen4_gbsa._MODE = "g2"
+    monkeypatch.setattr(qwen4_gbsa, "_OP", fake_op)
+    wrapper = qwen4_gbsa._make_wrapper(orig)
+    for rows in (1, 63, qwen4_gbsa.G2_MIN_ROWS):
+        out = _fused_call(wrapper, rows)
+        assert out == ("orig", rows)
+    assert calls["orig"] == [1, 63, qwen4_gbsa.G2_MIN_ROWS] and calls["op"] == []
+    # the row floor is its own counter: a decode start must not look like an over-limit batch
+    assert qwen4_gbsa._COUNTERS["fallback_rows"] == 3
+    assert qwen4_gbsa._COUNTERS["fallback_num_requests"] == 0
+    assert qwen4_gbsa._COUNTERS["fallback_reason"] == f"rows<={qwen4_gbsa.G2_MIN_ROWS}"
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "rows=1" in warnings[0].getMessage()
+
+
+def test_gate_uses_g2_one_row_above_the_floor(monkeypatch) -> None:
+    seen = {}
+
+    def fake_op(*args):
+        seen["rows"] = args[-3]
+
+    def orig(*args, **kwargs):
+        raise AssertionError("above the row floor the vendor wrapper must not run")
+
+    qwen4_gbsa.reset_for_tests()
+    qwen4_gbsa._MODE = "g2"
+    monkeypatch.setattr(qwen4_gbsa, "_OP", fake_op)
+    wrapper = qwen4_gbsa._make_wrapper(orig)
+    rows = qwen4_gbsa.G2_MIN_ROWS + 1
+    _fused_call(wrapper, rows)
+    assert seen["rows"] == rows
+    assert qwen4_gbsa._COUNTERS["fallback_rows"] == 0
+    assert qwen4_gbsa._COUNTERS["fallback_reason"] == ""
+
+
+def test_row_floor_env_override(monkeypatch, caplog) -> None:
+    env = "TILEINFER_QWEN4_GBSA_G2_MIN_ROWS"
+    qwen4_gbsa.reset_for_tests()
+
+    monkeypatch.setenv(env, "1024")
+    assert qwen4_gbsa.configure_from_env()["g2_min_rows"] == 1024
+    assert qwen4_gbsa.G2_MIN_ROWS == 1024
+
+    monkeypatch.setenv(env, "0")                 # legal: the pre-R38 gate, for A/B re-runs
+    assert qwen4_gbsa.configure_from_env()["g2_min_rows"] == 0
+
+    monkeypatch.setenv(env, "nope")              # a typo must not disable the floor quietly
+    assert qwen4_gbsa.configure_from_env()["g2_min_rows"] == qwen4_gbsa.G2_MIN_ROWS_DEFAULT
+    qwen4_gbsa.configure_from_env()              # second read: still one warning
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1 and "nope" in warnings[0].getMessage()
+
+    monkeypatch.delenv(env)
+    assert qwen4_gbsa.configure_from_env()["g2_min_rows"] == qwen4_gbsa.G2_MIN_ROWS_DEFAULT
 
 
 def test_metrics_expose_the_counters() -> None:
     qwen4_gbsa.reset_for_tests()
     block = qwen4_gbsa.metrics()
     for key in ("mode", "installed", "ours_calls", "vendor_calls", "fallback_non_fused",
-                "fallback_disabled", "fallback_pcp", "counts_are_static_in_graph"):
+                "fallback_disabled", "fallback_pcp", "counts_are_static_in_graph",
+                # R38: the row floor must be explainable from a metrics dump
+                "fallback_rows", "g2_min_rows"):
         assert key in block
+    assert block["g2_min_rows"] == qwen4_gbsa.G2_MIN_ROWS_DEFAULT
     assert block["counts_are_static_in_graph"] is True
 
 

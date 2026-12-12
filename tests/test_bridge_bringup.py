@@ -44,13 +44,50 @@ def test_every_env_gated_feature_is_in_the_bringup_pass() -> None:
         "qwen4_cann_sig",
         "qwen4_hc_combine",
         "qwen4_moe_down",
+        # The ``[G,2]`` sparse group list is one operand of the existing vendor call: no plan
+        # selects it, so the env switch plus this pass is the only install path
+        # (``.work/qwen4/gscan/PROBE_RESULT.md``).
+        "qwen4_gmm_kv",
         "qwen4_moe_init",
         "qwen4_moe_finalize",
         "qwen4_gbsa_compress",
         "qwen4_gbsa_store",
-        "qwen4_gbsa_compress_store",
-        "qwen4_gbsa_union",
         "qwen4_sampler_topk",
+        "qwen4_gbsa_union",
+        "qwen4_gbsa_compress_store",
+        # R57/R72: ``step.prep.qsa`` is env-gated and has no plan selection, so the bring-up
+        # pass is its only install path.  It was added to ``BRINGUP_HOOKS`` without this list
+        # being updated; the assertion is the reminder, not a suggestion.
+        "qwen4_step_prep",
+        # Read-only per-step host timeline: instrumentation, no plan selects it and nothing
+        # imports it unless TILEINFER_STEP_TIMELINE is set, but its enablement IS just the env
+        # var, so the bring-up pass is again the only install path.
+        "qwen4_step_timeline",
+        # The meta fuse is the *other* owner of the QSA metadata arithmetic (A0: move it after
+        # the per-step dedup lookup).  It has no plan selection either, and seam 2 of
+        # ``step.prep.qsa`` touches the same code, so its only install path is this pass.
+        "qwen4_meta_fuse",
+        # ``E_hit`` census: env-gated, measurement-only, and it *must* be reachable without a
+        # plan selection - a routing census that only the census arm can install is useless.
+        "moe_expert_hit",
+        # The entry-point probe is the diagnostic that answered "installed but never entered";
+        # it must be reachable in a normal service run, like the census it explains.
+        "moe_probe",
+        # The host-attribution probe: the eager segment is host-bound (83.8% busy) and the
+        # step-prep fusion bought only 238 us, so the ranking must be obtainable in a normal
+        # service run - a diagnostic only a special plan can install is not a diagnostic.
+        "host_attr",
+        # The reader-side SHM no-spin fix: env-gated like the rest, and its only install path
+        # is this pass (the default Qwen4 plan is all-vendor and selects no seam at all).
+        "qwen4_shm_no_spin",
+        # The dead-zero A/B arm: env-gated, off by default, and its only install path is this
+        # pass too.  An arm that a plan selection cannot reach is not an arm, so it must be here
+        # or the switch silently does nothing in every service run.
+        "qwen4_element_waste",
+        # P1/P3 of the round-3 platform plan: default-off launch eliminations whose enablement
+        # is the env var, so this pass is their only install path.
+        "qwen4_indexer_bypass",
+        "qwen4_compress_skip",
     }
     for name in compat_hooks.BRINGUP_HOOKS:
         assert name in compat_hooks.HOOKS, f"{name} is not declared"
@@ -109,28 +146,45 @@ def test_switch_on_without_an_install_is_a_warning(monkeypatch, caplog) -> None:
 
 
 def test_the_report_is_one_line_per_process_with_every_feature(monkeypatch) -> None:
-    """The absence of a column is itself a bug: all features report on one line, always.
+    """The absence of a column is itself a bug: every feature reports on one line, always.
 
     One line per process, never de-duplicated across ranks: collapsing them once hid the real
     "this rank never installed" bug.  ``pid``/``rank`` belong on the line for the same reason.
+    ``step_prep`` is the sixth since R72 (``grep step.prep`` matched nothing in either B2 arm);
+    ``moe_expert_hit`` is the seventh (the per-step ``E_hit`` census behind the MoE headroom);
+    ``moe_probe`` is the eighth (which class owns the MoE call, counted without a sync);
+    ``host_attr`` is the ninth (which host function owns the eager segment's 5.42 ms);
+    ``meta_fuse`` is the tenth (the QSA per-step dedup hit counter of the A0 seam);
+    ``mtp_compat`` is the eleventh (the Qwen4 MTP draft-config shim; on by default, so
+    "wrapped but never fired" must not look like "never installed" on the MTP arm); and
+    ``shm_no_spin`` is the twelfth (the reader-side SHM spin window, whose only symptom is TPOT);
+    and ``element_waste`` is the thirteenth (the two dead zero-fills, on by default since the
+    landing gate, which must still name itself when it is explicitly turned off).
     """
     monkeypatch.delenv("TILEINFER_QWEN4_MOE_DOWN", raising=False)
+    monkeypatch.delenv("TILEINFER_STEP_PREP_QSA", raising=False)
+    monkeypatch.delenv("TILEINFER_MOE_EXPERT_HIT", raising=False)
+    monkeypatch.delenv("TILEINFER_MOE_PROBE", raising=False)
+    monkeypatch.delenv("TILEINFER_HOST_ATTR", raising=False)
+    monkeypatch.delenv("TILEINFER_QWEN4_META_FUSE", raising=False)
+    monkeypatch.delenv("TILEINFER_DISABLE_QWEN4_MTP_COMPAT", raising=False)
+    monkeypatch.delenv("TILEINFER_QWEN4_SHM_NO_SPIN", raising=False)
+    monkeypatch.delenv("TILEINFER_DISABLE_QWEN4_SHM_NO_SPIN", raising=False)
+    monkeypatch.setenv("TILEINFER_QWEN4_ELEMENT_WASTE", "0")   # default is on; keep this row off
+    monkeypatch.delenv("TILEINFER_DISABLE_QWEN4_ELEMENT_WASTE", raising=False)
     rows = selfreport.log_feature_report(stream=False)
     assert [r["feature"] for r in rows] == [
-        "hc_mix",
-        "gbsa_compress",
-        "gbsa_store",
-        "gbsa_compress_store",
-        "gbsa_union",
-        "moe_down",
-        "hc_combine",
-        "sampler_topk",
+        "hc_mix", "gbsa_compress", "gbsa_store", "gbsa_compress_store", "gbsa_union",
+        "moe_down", "hc_combine", "sampler_topk", "step_prep",
+        "meta_fuse", "moe_expert_hit", "moe_probe", "host_attr", "mtp_compat", "shm_no_spin",
+        "element_waste", "indexer_bypass", "compress_skip",
     ]
     line = selfreport.report_line(rows, pid=1234, rank=3)
     assert "\n" not in line
     assert line.startswith("[tileinfer] pid=1234 rank=3 features ")
-    for name in ("hc_mix", "gbsa_compress", "gbsa_store", "gbsa_compress_store",
-                 "gbsa_union", "moe_down", "hc_combine", "sampler_topk"):
+    for name in ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine",
+                 "step_prep", "meta_fuse", "moe_expert_hit", "moe_probe", "host_attr",
+                 "mtp_compat", "shm_no_spin", "element_waste"):
         assert f"{name}=" in line, line
 
 
@@ -147,10 +201,12 @@ def test_the_real_install_path_runs_the_bringup_pass_and_the_report() -> None:
     from tileinfer.bridge import install as bridge_install
 
     source = inspect.getsource(bridge_install.apply_plan)
-    assert "install_bringup_hooks()" in source
+    # The call must still be there *and* must now carry the plan-derived region claims: a
+    # pass that runs without them installs a hook that a selected region already owns (B-F2).
+    assert "install_bringup_hooks(claims=_region_claims(plan))" in source
     assert "log_feature_report()" in source
     # the bring-up pass must run *after* the plan's own seams, so a plan selection still wins
-    assert source.index("seams.install_all(plan)") < source.index("install_bringup_hooks()")
+    assert source.index("seams.install_all(plan)") < source.index("install_bringup_hooks(")
 
 
 def test_the_gbsa_reason_is_a_global_not_a_silent_local() -> None:

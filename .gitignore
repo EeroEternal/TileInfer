@@ -28,7 +28,6 @@ export_only_prof_dir/
 
 # NPU/CANN runtime dumps and profiler output (agent-loop process artifacts, never commit)
 extra-info/
-export_only_prof_dir/
 *_prof_dir/
 profiling/
 exception_info.*
@@ -55,6 +54,27 @@ trace_out/
 
 # 本仓库专属推送凭据(含 PAT,禁止入库)
 .git-credentials.local
+
+# Generated Ascend C++ and run logs are evidence, not source: keep them out of git.
+# A probe script regenerates them; the repo keeps only the measured numbers.
+artifacts/**/*.cpp
+artifacts/**/*.log
+
+# --- 提交卫生（2026-12-11，见 docs/development-rules.md §0.4）------------------------
+# 运行日志：仓库根曾躺着 1.1 MB 的 stub_reg.log（未跟踪，但只靠运气）。
+*.log
+# 探针落盘的数组：h27/h29 的 perm 矩阵曾散在 benchmarks/probes/ 下。
+*.npy
+*.npz
+# 编译/现场核查输出目录（cceprint = CCE 源码与编译器打印，npuchk = 现场核查）。
+cceprint/
+npuchk/
+# 一次性的 bench 输出，含子目录形态（bench_out/ 只覆盖根层）。
+**/bench_out/
+
+# 生成的 JSON 只有两种可入库理由：data/** 的输入，或 docs/** 的文档记录。
+# 其余一律进 .work/（未跟踪）；确实构成某个 claim block 的 provenance 时，由该 claim 指名提交。
+!data/**/*.json
 
 # 环境副本与研究产物（本地保留，不入 git）
 .venv_qwen4/

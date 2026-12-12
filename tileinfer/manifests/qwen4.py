@@ -13,6 +13,24 @@ The model implementation itself is the vendor's (``vllm_ascend/models/qwen4_exp`
 architecture.  What this declaration buys today is the startup contract - a plan built from
 this checkpoint, a version gate that refuses a mismatched stack, and the seams that prove the
 vendor path was the one that ran.
+
+``step.prep.qsa`` joined ``required_capabilities`` in R103.  A capability can only be *selected
+by a plan* if the declaration requires it (``resolve.decide`` iterates the required list), and
+this deployment does require it: every decode step runs the QSA integer metadata chain, whoever
+serves it.  Both sides now have a declaration - the vendor baseline
+(``vllm_ascend.qsa_step_prep``) and the validated replacement
+(``tileinfer.qwen4_step_prep``, default since the B2 PASS) - so ``vendor_first`` still plans the
+unchanged vendor arm and only ``tileinfer_first`` plans the fused one.
+
+``spec.mtp`` is the first **optional** capability (``optional_capabilities``, not
+``required_capabilities``): the checkpoint ships the MTP head (31 tensors / 1.599 GiB,
+``text_config.mtp_num_hidden_layers = 1``), so the service *can* draft with it, but it does not
+*need* to - speculative decoding buys TPOT at the cost of TTFT and 536 MB of HBM, and its
+output is U class.  Declaring it optional keeps a normal plan servable and off, while
+``tileinfer plan build --opt-in spec.mtp`` (or ``TILEINFER_OPT_IN=spec.mtp`` for the start
+script's rebuild) is the one expressible way to turn it on.  ``support["mtp"]`` stays
+``not_verified`` because the freshness of that support statement is per-release; the evidence
+lives on the provider declaration (``providers/candidates.py:QWEN4_MTP``).
 """
 
 from __future__ import annotations
@@ -77,7 +95,25 @@ QWEN4 = ModelManifest(
             Capability.STATE_LINEAR,
             Capability.QUANT_VERIFY,
             Capability.HC_MIX,
+            Capability.STEP_PREP_QSA,
         )
+    ),
+    #: Off unless the plan asks for it by name (``--opt-in spec.mtp``).  Not in
+    #: ``required_capabilities``: a plan without speculative decoding must stay servable.
+    #:
+    #: ``region.qwen4_layer`` is the second optional entry and it is the **region anchor**
+    #: (``contracts/capabilities.REGION_CAPABILITIES``): opting into it hands the whole decoder
+    #: layer (MoE routed/init/finalize/down + hc mix/combine + QSA step prep, plus the four
+    #: env-gated hooks with no capability name) to one provider instead of the operator seams.
+    #: It is listed here - not in ``required_capabilities`` - for two reasons: a plan without it
+    #: must stay servable, and the only way in must be an explicit opt-in (a region may never be
+    #: picked up by ``--allow-candidates``; ``ProviderSpec.validate`` refuses the ``model_type``
+    #: cover that path keys on).  Declaring it changes no plan id: the anchor is excluded from
+    #: the manifest fingerprint (``contracts/manifest.py::fingerprint``) because the *selection*
+    #: is the decision, and the shipped plan keeps hashing to ``9126628fda14f7e5``.
+    optional_capabilities=(
+        Capability.SPEC_MTP.value,
+        Capability.REGION_QWEN4_LAYER.value,
     ),
     benchmark={
         # Recorded through /v1/completions with the vendor path only (2026-12-07,

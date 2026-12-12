@@ -34,8 +34,10 @@ median (``.work/qwen4/design/raw/p7_combine_sweep*.json``)::
 141.56 MB per call at T=3840 (62.9 read + 15.7 read + 62.9 write) is the traffic floor and this
 kernel is at it: a pure ``copy2`` reference moving the same bytes takes 84.87 us against our
 79.66-81.88 us, i.e. we are faster than the same-traffic copy.  There is nothing left in the
-pure-replacement direction; the remaining win would need the *fused stats* variant (design §6),
-which is **not** part of this module.
+pure-replacement direction; the remaining win is the *fused stats* variant, and its ``rstd``
+half is P7 stage 2 (``WRITE_STATS``).  (P7 stage 2b -- a second ``inj`` half behind ``WRITE_INJ``
+-- was measured end-to-end and deleted on 2026-12-11 as a net regression; see
+``docs/topics/hc_chain.md``.)
 
 Bitwise, not approximate
 ------------------------
@@ -52,6 +54,30 @@ Tiling rule (frozen, integer-only)
 cdiv(rows, ROWS_PER_PROG)``.  Both arms are bitwise-verified.  This is a **python constant** chosen
 from ``rows`` -- never a device value, never ``injection is None``, never a data read -- because
 the shape is part of a captured graph and the branch must be resolvable at trace time.
+
+The fold ("L1"), ``TILEINFER_QWEN4_HC_COMBINE_FOLD`` (default **off**)
+-------------------------------------------------------------------
+``combine`` and the ``HC.mix`` that consumes it are two launches where one would do: the
+combine's output is read by exactly one kernel, on the same stream, immediately.  With the
+switch set, a **pair-head** (the bridge's ``combine_and_mix`` wrapper) passes ``defer=True`` to
+:func:`serve`, which then allocates the output buffer and returns it **unwritten**; the ``T == 1``
+vector ``_hc_down`` kernel forms the same value in its prologue with :func:`_hc_blend` -- the very
+function this module's kernel stores, so the blend and its bf16 fence are one implementation, not
+two -- and writes it into that buffer from program ``ob == 0``.  The launch that disappears is
+``_combine_final``; the work does not disappear, and the pre-registered device experiment in
+``docs/topics/hc_chain.md`` treats any growth of the fused kernel's own duration
+as the falsifier.
+
+Two things the band must not be widened past without a new proof:
+
+* ``T == 1`` is the only shape where the mix needs **nothing** from the combine before ``down``
+  runs: no stats kernel (the vector path computes ``rstd`` itself from a whole-row tile) and no
+  ``rstd`` channel consumer (``stats_is_rstd_only(1, *)`` is ``False``).  ``2 <= T < 128`` has a
+  stats kernel that *reads* the combined row, and ``T >= 128`` consumes the channel -- both would
+  need the fold to reproduce ``rstd`` first;
+* the vector kernel runs ``n_out`` programs per row, and every one of them needs the whole row for
+  its sum of squares, so the prologue's blend is executed ``n_out`` times per row (32 at ``T=1``).
+  That is why the saving is bounded by the launch, not by the kernel body.
 
 Layout
 ------
@@ -71,9 +97,12 @@ points.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, Optional, Tuple
 
 import torch
+
+from .. import ab_override as _ab
 
 try:  # a CPU-only box has no triton, and must still be able to import the contract
     import triton
@@ -118,6 +147,13 @@ _MODES = ("vendor", "auto", "ours")
 
 _COUNTERS: Dict[str, int] = {
     "ours_calls": 0,
+    #: Kernel-language observability (protocol P9).  ``tl_calls`` moves when the TileLang
+    #: carrier is **selected** for a call; ``tl_fired`` moves at the launch site, after
+    #: ``carrier.launch`` returned.  They differ when a carrier is selected but its
+    #: ``supported()`` declines -- keeping them separate is the point: "flipped" is not
+    #: "fired", and only the latter proves the flip reached the device.
+    "tl_calls": 0,
+    "tl_fired": 0,
     #: every call served by the vendor: ``delegated_calls == fallback_shape + fallback_band
     #: + fallback_disabled + fallback_probe + fallback_capture + kernel_errors``.
     "delegated_calls": 0,
@@ -133,6 +169,32 @@ _COUNTERS: Dict[str, int] = {
     "stats_aborted": 0,
     #: stage 2: the channel refused (T > buffer after a capture, allocation refused, no eps)
     "stats_refused": 0,
+    #: stage 2 (c0): a **gated** decode-band site (2 <= T < 128) where no mix may consume the
+    #: ``rstd`` write (the stats kernel also emits ``injection`` there), so it was not even
+    #: reserved.  While the channel is armed, ``stats_written + stats_skipped_dead +
+    #: stats_refused`` covers every ``ours_calls`` (an abort moves one back out of written).
+    "stats_skipped_dead": 0,
+    #: (fold) combine calls that **deferred** to the next ``HC.mix`` instead of launching: the
+    #: returned buffer is allocated but not written until the folded ``_hc_down`` prologue runs.
+    "fold_calls": 0,
+    #: (fold) deferred buffers that had to be written by the ordinary kernel after all -- the
+    #: miss side of the trigger rate (``fold_fired`` lives in ``hc_mix``'s block).
+    "fold_materialized": 0,
+    #: (fold) a pending descriptor was still alive when the next pair-head arrived (impossible
+    #: while the pair runs to completion; counted so a leak is visible instead of silent)
+    "fold_superseded": 0,
+    #: (fold) the pair-head asked to defer, but ``T != 1``: the vector path is the only band
+    #: where the mix needs no pre-combine read (see ``providers/capability/hc_mix.py``)
+    "fold_rejected_band": 0,
+    #: (fold) the pair-head asked to defer, but the TileLang carrier arm is forced (``..._TL``
+    #: set): the two A/B arms must not both own one call, so the fold stands down
+    "fold_rejected_tl": 0,
+    #: (fold) the pair-head asked to defer, but a buffer is not row-major (``stride(0)`` wider
+    #: than the row).  ``plan`` accepts that -- the standalone kernel takes strides -- while the
+    #: folded prologue indexes rows by ``row * D``, so those calls keep their launch
+    "fold_rejected_layout": 0,
+    #: (fold) ``TILEINFER_QWEN4_HC_COMBINE_FOLD`` held an unparseable value: fail closed to off
+    "fold_bad_mode": 0,
     "probe_calls": 0,
     "probe_failed": 0,
     "probe_inconclusive": 0,
@@ -202,6 +264,27 @@ def in_band(t: int) -> bool:
     return True
 
 
+def stats_write_is_dead(t: int, has_gate: bool) -> bool:
+    """Whether the P7 ``rstd`` channel write at this **site** can never be consumed.
+
+    The channel's only reader is ``try_consume`` and ``HC.mix`` calls it only when
+    ``hc_mix.stats_is_rstd_only(T, gate is not None)`` is true (``bridge/qwen4_hc.py:1076``).
+    With a gate present that predicate is true only where ``_dot_config`` sets ``KS == 1``
+    (``T >= 128``): below that the stats kernel also produces ``injection`` and must run
+    whatever ``rstd`` says, so the write is dead.  The one **gate-less** site (the final mixer,
+    ``use_combine=False``) is a real consumer at every ``T >= 2`` and keeps its write.
+
+    ``T < 2`` is deliberately outside the definition: it is the vector path, not the measured
+    decode band this change targets, so it keeps today's behaviour.
+    """
+    t = int(t)
+    if not has_gate or t < 2:
+        return False
+    from .hc_mix import stats_is_rstd_only  # the consumer's own predicate: one source of truth
+
+    return not stats_is_rstd_only(t, has_gate)
+
+
 def set_vendor(fn: Optional[Any]) -> None:
     """Inject the vendor entry point (``hc.combine_final``).  Called by the bridge only."""
     global _VENDOR
@@ -223,9 +306,225 @@ def vendor_available() -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# the fold ("L1"): the standalone launch disappears, the work moves to ``_hc_down``
+# --------------------------------------------------------------------------- #
+#: ``TILEINFER_QWEN4_HC_COMBINE_FOLD=1`` turns the pair ``combine -> mix`` into one launch:
+#: the combine **defers** (it allocates the output buffer and returns it unwritten) and the
+#: ``T == 1`` vector ``_hc_down`` kernel forms ``bf16(r + c*b)`` in its prologue with
+#: ``_hc_blend`` -- i.e. the same function this module's own kernel stores, with the same bf16
+#: fence -- writing it into the deferred buffer from program ``ob == 0``.
+#:
+#: ==============  ==============================================================
+#: unset (default) **off**: ``serve`` launches exactly as before, byte for byte
+#: ``=1``          defer on ``T == 1`` pair-heads (the only band that is legal today)
+#: ``=0``          explicit off (same path as unset; the rollback spelling)
+#: ==============  ==============================================================
+#:
+#: **Band = T == 1 only**, and that is structural, not a tuning choice:
+#:
+#: * ``2 <= T < 128``: the stats kernel runs (a gated site needs its ``injection``) and it
+#:   *reads* ``x``.  Nothing may defer the write of ``x`` while a kernel in front of ``down``
+#:   needs it, so those calls keep their launch (``fold_rejected_band``);
+#: * ``T >= 128`` (``KS == 1``): the mix skips the stats kernel through the P7 ``rstd`` channel,
+#:   i.e. it would have to take ``rstd`` over from the deleted combine.  That is a different
+#:   change with its own proof (design §5) and it is not where the derived 0.193 ms/step lives;
+#: * ``T == 1``: ``stats_is_rstd_only(1, *)`` is ``False`` -- the mix never asks the channel and
+#:   the vector down kernel already computes ``rstd`` from a full-row ``[HC, H]`` tile.  So the
+#:   fold touches no channel state and no reduction tree.
+#:
+#: The env default is read **once** (``fold_mode`` caches it), like every other switch in this
+#: module: a value that changed at run time would put two operators behind one recorded NPUGraph.
+#:
+#: ``varies_per_call = True`` **for the A/B control channel only** (``providers/ab_override``).
+#: ``fold_mode`` re-reads ``ab_override.arm(_FOLD_ENV)`` on every call, so a measurement harness
+#: that holds ``TILEINFER_AB_OVERRIDE=1`` can alternate the fold on and off between rounds in one
+#: process (runbook §9 item 5: the alternative was 44 cold starts, ~154 min).  With no arm set --
+#: i.e. in production, always -- this returns the frozen env value and the behaviour is
+#: byte-identical to before; ``tests/test_ab_override.py`` pins that.  The *pair head* that passes
+#: ``defer=True`` is still a capture-time installation (``bridge/qwen4_hc_combine._arm_fold``
+#: consults this function, so a harness arms it once, after the first ``set_arm``, and leaves it
+#: patched for every later round), and an already-recorded NPUGraph replays the arm it was
+#: captured with.
+_FOLD_ENV = "TILEINFER_QWEN4_HC_COMBINE_FOLD"
+_FOLD_TRUE = {"1", "true", "yes", "on"}
+_FOLD_FALSE = {"0", "false", "no", "off"}
+_FOLD_MODE: Optional[str] = None
+#: Override values that already produced a ``fold_bad_mode`` warning, so a typo in an arm table
+#: is reported once instead of once per ``HC.mix`` call (81 per step).
+_FOLD_BAD_OVERRIDE: set = set()
+#: The one-shot descriptor: ``{out, residual, block_output, injection, plan, has_gate}``.
+#: Never touched on a trace surface -- it is written by ``serve`` and popped by the bridge's
+#: ``HC.mix`` body, both inside opaque custom-op bodies (dynamo never sees either).
+_PENDING: Optional[Dict[str, Any]] = None
+
+
+def _parse_fold(raw: str) -> Tuple[str, bool]:
+    """``(mode, unparseable)``.  Empty means off; anything unknown is *off* and flagged."""
+    text = raw.strip().lower()
+    if text in _FOLD_TRUE:
+        return "on", False
+    if text in _FOLD_FALSE or text == "":
+        return "off", False
+    return "off", True
+
+
+def fold_mode() -> str:
+    """``"on"`` / ``"off"``.  Unset and unparseable both mean off (fail closed).
+
+    Resolution order: an A/B override (``providers/ab_override``, measurement only, ``None`` in
+    production) > the env value resolved once at first use.  A *bad* override value falls back to
+    the frozen env value (never to a silent flip), is counted and warned about once.  See the
+    ``varies_per_call`` note on ``_FOLD_ENV`` for why the override exists and what still freezes
+    it (capture).
+    """
+    global _FOLD_MODE
+    override = _ab.arm(_FOLD_ENV)  # one global-bool check when nothing is armed
+    if override is not None:
+        mode, bad = _parse_fold(override)
+        if not bad:
+            return mode
+        if override not in _FOLD_BAD_OVERRIDE:
+            _FOLD_BAD_OVERRIDE.add(override)
+            _COUNTERS["fold_bad_mode"] += 1
+            _log.warning(
+                "TileInfer HC.combine fold: invalid A/B arm %s=%r; known values are 0/1 - "
+                "using the frozen environment value", _FOLD_ENV, override,
+            )
+    if _FOLD_MODE is None:
+        mode, bad = _parse_fold(os.environ.get(_FOLD_ENV, ""))
+        if bad:
+            _COUNTERS["fold_bad_mode"] += 1
+            _log.warning(
+                "TileInfer HC.combine fold: invalid %s=%r; known values are 0/1 - keeping it "
+                "off", _FOLD_ENV, os.environ.get(_FOLD_ENV),
+            )
+        _FOLD_MODE = mode
+    return _FOLD_MODE
+
+
+def fold_enabled() -> bool:
+    return fold_mode() == "on"
+
+
+def set_fold_for_tests(mode: str) -> None:
+    """Pin the switch without touching the environment (tests only)."""
+    global _FOLD_MODE
+    _FOLD_MODE = "on" if mode == "on" else "off"
+
+
+def pending() -> Optional[Dict[str, Any]]:
+    """The live deferred descriptor, or ``None`` (diagnostics/tests: no consumption)."""
+    return _PENDING
+
+
+def take_pending(x: torch.Tensor) -> Optional[Dict[str, Any]]:
+    """Pop the deferred combine whose output **is** ``x``; ``None`` when there is none.
+
+    Identity is the whole contract, and it is the same one the P7 channel already relies on
+    (``qwen4_hc_stats_channel._consume``'s ``writer is not x``): the value the model passes to
+    ``HC.mix`` is the object ``serve`` returned.  Hypothesis "same data pointer" would be wrong
+    -- the caching allocator reuses addresses.
+    """
+    global _PENDING
+    desc = _PENDING
+    if desc is None or desc["out"] is not x:
+        return None
+    _PENDING = None  # one-shot: a descriptor can be consumed at most once
+    return desc
+
+
+def materialize(desc: Optional[Dict[str, Any]], reason: str = "missed") -> bool:
+    """Write a deferred buffer now, through the ordinary kernel.  Fail-closed helper.
+
+    Called by the bridge whenever the pair did **not** end in the folded kernel: a mix on a
+    different tensor, a vendor/retired mix, a direct ``T != 1`` call.  Returns whether anything
+    was written.  An exception here is a real device failure (the kernel that has launched
+    thousands of times could not launch) and is deliberately **not** swallowed: serving on an
+    unwritten buffer would be a wrong answer, not a slow one.
+    """
+    if desc is None:
+        return False
+    _COUNTERS["fold_materialized"] += 1
+    launch(desc["residual"], desc["block_output"], desc["injection"], desc["plan"],
+           out=desc["out"])
+    return True
+
+
+def clear_pending() -> None:
+    """Drop the descriptor without writing it (tests/teardown only -- never a serving path)."""
+    global _PENDING
+    _PENDING = None
+
+
+def _fold_layout_ok(residual: torch.Tensor, block_output: torch.Tensor,
+                    injection: Optional[torch.Tensor]) -> bool:
+    """Whether the three buffers are row-major, i.e. indexable as ``row * width``.
+
+    The standalone kernel is given ``stride(0)`` and does not care; the folded prologue hard-codes
+    ``t * D_CONST`` / ``t * H_CONST`` (the row offsets), so a padded row would line it up on the
+    wrong elements.  ``plan`` deliberately accepts such tensors, so this is a *separate* gate and
+    a separate counter -- rejecting them as "band" would make the reason unreadable.
+    """
+    if int(residual.stride(0)) != int(residual.shape[1]):
+        return False
+    if int(block_output.stride(0)) != int(block_output.shape[1]):
+        return False
+    if injection is not None and int(injection.stride(0)) != int(injection.shape[1]):
+        return False
+    return True
+
+
+def _defer(residual: torch.Tensor, block_output: torch.Tensor,
+           injection: Optional[torch.Tensor], p: Dict[str, Any],
+           has_gate: bool) -> torch.Tensor:
+    """Allocate the combine's output and hand ownership of the write to the next ``HC.mix``."""
+    global _PENDING
+    if _PENDING is not None:
+        # Only reachable if a previous pair never reached its mix (an exception between the two
+        # ops).  The old buffer is still referenced here, so writing it cannot be a use-after
+        # free; the new descriptor replaces it.
+        _COUNTERS["fold_superseded"] += 1
+        materialize(_PENDING, reason="superseded")
+    out = residual.new_empty(residual.shape)
+    _PENDING = {
+        "out": out,
+        "residual": residual,
+        "block_output": block_output,
+        "injection": injection,
+        "plan": dict(p),
+        "has_gate": bool(has_gate),
+    }
+    _COUNTERS["fold_calls"] += 1
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # kernel
 # --------------------------------------------------------------------------- #
 if _TRITON_AVAILABLE:
+
+    @triton.jit
+    def _hc_blend(r, b, c, HAS_INJECTION: tl.constexpr):
+        """``bf16(r + c * b)`` -- **the one blend**, and the one bf16 fence.
+
+        Every site that produces a combined row calls this function and nothing else: the
+        standalone kernel below, and both passes of the folded ``_hc_down`` prologue
+        (``providers/capability/hc_mix.py``).  Sharing one body is the structural half of the
+        fold's bitwise claim -- the *arithmetic* half is the statement order, which is frozen
+        here: the injection multiply is its own statement whose result is then added, and the
+        only rounding is the single ``.to(tl.bfloat16)`` at the end.  ``r``/``b`` arrive already
+        widened to fp32 by the caller (the vendor computes ``f32(residual) + f32(block) *
+        f32(injection)`` and rounds once at the store).
+
+        ``c`` is whatever the injection broadcast is at that call site: ``inj[:, None]``
+        ``[HC, 1]`` for a whole-row tile, or a 0-d scalar for one stream's K chunk.  Triton's
+        broadcast rules make the body rank-polymorphic, so all three call sites share it
+        verbatim.  With ``HAS_INJECTION=False`` the multiply is pruned by the constexpr and the
+        result is ``bf16(r + b)`` -- also the vendor's ``injection=None`` form.
+        """
+        if HAS_INJECTION:
+            b = b * c
+        return (r + b).to(tl.bfloat16)
 
     @triton.jit
     def _combine_final_kernel(
@@ -260,8 +559,7 @@ if _TRITON_AVAILABLE:
         computed from the **stored bf16 value**, which is exactly what the two-pass path loads,
         and reduced with ``tl.sum(..., axis=1)`` over the same 2048-wide axis -- measured
         bit-identical to ``_hc_stats_kernel``'s ``[BT_S, 2048]`` tile (``p7s2_reduce_tree.json``,
-        0/15360 differences).  With ``WRITE_STATS=False`` both new arguments are dead and the
-        emitted code is stage 1 byte for byte.
+        0/15360 differences).
         """
         pid = tl.program_id(0)
         s = tl.arange(0, HC_COUNT)[:, None]
@@ -285,14 +583,19 @@ if _TRITON_AVAILABLE:
                     inj = tl.load(
                         injection_ptr + row * s_inj + tl.arange(0, HC_COUNT)
                     ).to(tl.float32)
-                    b = b * inj[:, None]
-                o = (r + b).to(tl.bfloat16)
+                    c = inj[:, None]
+                else:
+                    c = r  # dummy: the constexpr prunes the multiply, this value is never read
+                # One body for every producer of a combined row -- see ``_hc_blend``.  The
+                # folded ``_hc_down`` prologue calls the same function, which is what makes the
+                # fold bitwise rather than "the same statements copied twice".
+                o = _hc_blend(r, b, c, HAS_INJECTION)
                 tl.store(output_ptr + row * s_out + s * GROUP_DIM + i, o)
                 if WRITE_STATS:
                     of = o.to(tl.float32)
                     ssq = tl.sum(of * of, axis=1)
-                    tl.store(rstd_ptr + row * HC_COUNT + tl.arange(0, HC_COUNT),
-                             tl.rsqrt(ssq / GROUP_DIM + EPS))
+                    rstd_row = tl.rsqrt(ssq / GROUP_DIM + EPS)
+                    tl.store(rstd_ptr + row * HC_COUNT + tl.arange(0, HC_COUNT), rstd_row)
 
 
 # --------------------------------------------------------------------------- #
@@ -377,20 +680,167 @@ def plan(residual: torch.Tensor, block_output: torch.Tensor,
 # --------------------------------------------------------------------------- #
 # launch / delegate
 # --------------------------------------------------------------------------- #
+#: TileLang carrier switch.  **A/B-only: default OFF since the 2026-12-11 effectiveness
+#: review** (``docs/topics/step_ledger.md`` §6, original ``docs/notes/tl_default_on_20261211.md`` §生效性复审, 已归档,
+#: ``docs/topics/step_ledger.md`` §6; original ``docs/notes/gate_effectiveness_20261211.md`` §4.1, 已归档).  The measured win itself is real --
+#: the flat-grid carrier (``hc_combine_tl_grid``) is 0.62-0.76x Triton on the **plain** decode
+#: band, ``1 <= T <= 16`` -- but the default predicate cannot reach it in the shipping
+#: configuration: the P7 stats channel attaches ``stats`` to every production call, and
+#: :func:`tilelang_wins` rejects a call that carries ``stats``.  With the channel armed the
+#: plain band was an **empty set** (P9 effectiveness: 0 % at c=1/8/16), so default-on was
+#: "default-on but dead code" under ``docs/development-rules.md`` §0.3.
+#:
+#: =================  ===============================================================
+#: unset (default)    **off**: the Triton kernel below serves every shape (what shipped
+#:                    before the flip, byte-identical).
+#: ``=1``             the opt-in A/B arm: force the TileLang carrier wherever it can frame
+#:                    the shape (including the stats variant, which is 1.47-2.09x slower).
+#: ``=0``             explicit off (the same path as unset; kept as the rollback spelling).
+#: =================  ===============================================================
+#:
+#: delete_when: the stats-variant TL is <=1.05x Triton (deadline 2026-12-18)
+#: (the plain band it currently covers is empty, and the stats variant is 1.47-2.09x slower,
+#: so today there is nothing to default-on; re-flip only after ``tl_fired`` proves a non-empty
+#: band in a real dump.)
+#:
+#: ``varies_per_call = False`` (capture-time only; listed in ``providers/ab_override``'s
+#: ``CAPTURE_TIME_ONLY``).  The carrier is a *different compiled kernel*, it is the fold's
+#: mutual-exclusion partner (``fold_rejected_tl``), and a mid-process flip would put two kernels
+#: behind one recorded NPUGraph.  It is deliberately **not** wired for the A/B override.
+_TL_ENV = "TILEINFER_QWEN4_HC_COMBINE_TL"
+#: Which carrier a TileLang arm uses: ``grid`` (default, the faster one) or ``legacy``
+#: (``hc_combine_tl``, the pre-flip carrier, kept as the rewrite/ablation reference only --
+#: it wins no measured shape, see the dated removal note in its module docstring).
+#: ``varies_per_call = False``: carrier identity = which kernel object runs (capture-time only).
+_TL_CARRIER_ENV = "TILEINFER_QWEN4_HC_COMBINE_TL_CARRIER"
+_TL_TRUE = {"1", "true", "yes", "on"}
+_TL_FALSE = {"0", "false", "no", "off"}
+
+#: The measured winning band, in tokens.  Ledger #10 / the grid probe measured T=1,2,4,8,16
+#: at 0.62-0.76x Triton; T=640/1165/6529/7681 are 1.27-2.78x.  Nothing between 16 and 640
+#: was measured, so the band edge is the measured edge, not an interpolation.
+TL_WIN_MAX_T = 16
+
+#: Default **off** -- see the switch block above for the evidence and the date.  Kept as a
+#: named constant (rather than deleting the default policy) so the A/B predicate stays
+#: testable and a future, measured re-flip is one line, not a rewrite.
+TL_DEFAULT_ON = False
+
+#: One entry per carrier module: the module, or ``False`` once it was found unavailable.
+_TL: Dict[str, Any] = {"grid": None, "legacy": None}
+_TL_MODE: Optional[str] = None
+
+
+def tl_mode() -> str:
+    """``"off"`` / ``"force"`` / ``"default"``.  Read once per process, never on the hot path.
+
+    Unset (and unparseable) means ``"off"`` because ``TL_DEFAULT_ON`` is ``False``: an
+    unvalidated or unexpected value must not put a carrier back on the serving path.  ``=1``
+    is the explicit A/B arm (``"force"``); ``=0`` is an explicit off.  The kernel *gates*
+    stay fail-closed either way, and every arm is bitwise-verified by the install probe
+    before it runs.
+    """
+    global _TL_MODE
+    if _TL_MODE is None:
+        raw = os.environ.get(_TL_ENV, "").strip().lower()
+        if raw in _TL_FALSE:
+            _TL_MODE = "off"
+        elif raw in _TL_TRUE:
+            _TL_MODE = "force"
+        else:
+            _TL_MODE = "default" if TL_DEFAULT_ON else "off"
+    return _TL_MODE
+
+
+def tilelang_wins(p: Optional[Dict[str, Any]]) -> bool:
+    """The default policy's predicate.  Pure integer/flag function of the plan, no device read.
+
+    Two conditions, both measured (grid probe §7, ledger #10):
+
+    * **plain variant only** -- ``p["stats"] is None``.  ``WRITE_STATS`` is a
+      different decomposition (one row per program, an extra ``[HC, GD]`` reduce) and the grid
+      carrier is 1.47-2.09x Triton there, so those calls keep the Triton kernel;
+    * **decode band only** -- ``1 <= T <= 16``.  At T>=640 the same carrier is 1.27-2.78x
+      because TileLang can only express the elementwise blend on its SIMT path.
+    """
+    if not p:
+        return False
+    if p.get("stats") is not None:
+        return False
+    try:
+        t = int(p["T"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return 1 <= t <= TL_WIN_MAX_T
+
+
+def _carrier(name: str) -> Optional[Any]:
+    """Import + cache one carrier module.  ``None`` when it is unavailable, never raises."""
+    if _TL.get(name) is None:
+        try:
+            if name == "legacy":
+                from . import hc_combine_tl as mod
+            else:
+                from . import hc_combine_tl_grid as mod
+            _TL[name] = mod if mod.available() else False
+        except Exception as exc:  # pragma: no cover - import-time only
+            _log.warning("hc_combine TL carrier %r unavailable (%s); staying on Triton", name, exc)
+            _TL[name] = False
+    return _TL[name] or None
+
+
+def _tilelang_carrier(plan: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+    """The carrier that serves this plan, or ``None`` for the Triton kernel.
+
+    Called with no argument it answers "is a TileLang arm forced?" (``None`` whenever the
+    default policy is not in play), which is what the gate tests pin.
+    """
+    mode = tl_mode()
+    if mode == "off":
+        return None
+    if mode == "default" and not tilelang_wins(plan):
+        return None
+    forced = os.environ.get(_TL_CARRIER_ENV, "").strip().lower()
+    return _carrier("legacy" if forced == "legacy" else "grid")
+
+
 def launch(residual: torch.Tensor, block_output: torch.Tensor,
-           injection: Optional[torch.Tensor], p: Dict[str, Any]) -> torch.Tensor:
+           injection: Optional[torch.Tensor], p: Dict[str, Any],
+           out: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Run the band kernel.  Caller has already checked :func:`plan`.
 
     ``out = residual.new_empty(...)`` is the vendor's own contract (``hc.py:489``): a new buffer,
     never ``residual`` -- the layer above keeps ``residual`` as the next block's handle.
+
+    ``out`` (the fold's rollback path, :func:`materialize`) writes into a buffer the caller
+    already handed out instead of allocating.  A caller-provided ``out`` **disables the TileLang
+    carrier** by construction: the carrier allocates its own output, so honouring it here would
+    leave the caller's buffer unwritten.
 
     ``p["stats"]`` (P7 stage 2, optional) is the bridge-owned channel entry for this call:
     ``{"rstd": [rows, HC] fp32 view, "stamp": [1] int32, "seq": int, "eps": float}``.  Without it
     the two extra pointers are the usual ``residual`` dummy and ``WRITE_STATS=False`` deletes both
     new statements from the kernel -- i.e. the stage-1 operator, unchanged.
     """
+    if out is None:
+        tl_impl = _tilelang_carrier(p)
+    else:
+        # (fold rollback) a caller-provided ``out`` cannot be served by the carrier: it allocates
+        # its own output buffer, so the caller's buffer would stay unwritten.
+        tl_impl = None
+    if tl_impl is not None:
+        # P9: "selected" is counted here, one line before the carrier's own support gate, so
+        # a carrier that is configured but cannot frame this shape is visible as
+        # ``tl_calls > tl_fired`` instead of silently disappearing.
+        _COUNTERS["tl_calls"] += 1
+        if tl_impl.supported(residual, block_output, injection, p):
+            out = tl_impl.launch(residual, block_output, injection, p)
+            # P9: the launch site, after the call returned -- never at the decision site.
+            _COUNTERS["tl_fired"] += 1
+            return out
     rows = int(p["T"])
-    out = residual.new_empty(residual.shape)
+    if out is None:
+        out = residual.new_empty(residual.shape)
     if not rows:  # the vendor also skips the launch (``if rows:``) and returns the empty tensor
         return out
     rpp = int(p["rpp"])
@@ -673,7 +1123,8 @@ def _is_capturing() -> bool:
 
 def serve(residual: torch.Tensor, block_output: torch.Tensor,
           injection: Optional[torch.Tensor], hc_count: int,
-          eps: float = -1.0) -> torch.Tensor:
+          eps: float = -1.0, *, has_gate: bool,
+          defer: bool = False) -> torch.Tensor:
     """Public body: shape gate -> band -> fail-closed fallbacks, all inside the opaque op.
 
     Every decision here is a **python-level static** property of the tensors plus the frozen
@@ -684,6 +1135,17 @@ def serve(residual: torch.Tensor, block_output: torch.Tensor,
     ``eps`` (P7 stage 2) is the module's ``rms_norm_eps``.  It is only used to publish ``rstd``
     for ``HC.mix``; ``-1``/NaN (the caller could not read it) simply means "do not publish", and
     then every mix computes ``rstd`` itself -- exactly the stage-1 behaviour.
+
+    ``has_gate`` is **required** (keyword-only, no default): it is whether the mix paired with
+    this site has a gate (the bridge reads ``module._textgr_gate``).  A gated decode-band site
+    (2 <= T < 128) cannot have its ``rstd`` consumed -- see :func:`stats_write_is_dead` -- so the
+    channel write is skipped there instead of paying for it on every call.
+
+    ``defer`` (fold, default ``False``) is passed as a **literal** by the pair-head wrapper, i.e.
+    it means "the caller is ``combine_and_mix`` and ``HC.mix`` runs as the very next op".  When it
+    is true, ``T == 1`` and the fold switch is on, this call returns an **unwritten** buffer and
+    the next mix's folded ``_hc_down`` prologue writes it (:func:`_defer`, :func:`take_pending`).
+    Any other combination launches exactly as before, so ``defer`` alone changes nothing.
     """
     p = plan(residual, block_output, injection, hc_count)
     if not _ENABLED:
@@ -714,18 +1176,49 @@ def serve(residual: torch.Tensor, block_output: torch.Tensor,
         _COUNTERS["fallback_capture"] += 1
         return _delegate(residual, block_output, injection, hc_count)
     _COUNTERS["ours_calls"] += 1
+    # ---- the fold ("L1"): hand the write to the next ``HC.mix`` ---------------------------- #
+    # Placed after every gate above (so a delegated call can never defer) and before the stats
+    # channel (a deferred call must not reserve a slot it will never fill).  ``defer`` is a
+    # *python constant baked into the graph* by the pair-head wrapper -- it says "a mix follows
+    # immediately"; the band is the second, independent condition.
+    if defer and fold_enabled():
+        if int(p["T"]) != 1:
+            _COUNTERS["fold_rejected_band"] += 1
+        elif not _fold_layout_ok(residual, block_output, injection):
+            _COUNTERS["fold_rejected_layout"] += 1
+        elif tl_mode() != "off":
+            # The TileLang carrier arm and the fold must not both own one call: the carrier
+            # launches its own combine kernel, so deferring as well would double-count the
+            # work (and the carrier would write a buffer nobody asked for).  Forced ``..._TL``
+            # therefore wins and the fold stands down for this process.
+            _COUNTERS["fold_rejected_tl"] += 1
+        else:
+            out = _defer(residual, block_output, injection, p, has_gate)
+            if _STATS_CHANNEL is not None:
+                # ``T == 1`` never has a consumer: ``stats_is_rstd_only(1, *)`` is False, so the
+                # mix's ``try_consume`` is not even asked.  Counting the skipped write here (and
+                # not reserving it) keeps the channel's identity
+                # ``written + skipped_dead + refused == ours_calls`` true, which is what the
+                # c0 tests pin; the write is dead for two independent reasons now.
+                _COUNTERS["stats_skipped_dead"] += 1
+            return out
     # P7 stage 2: reserve this call's channel slot *after* every gate, so a delegated call never
     # writes it.  ``begin`` is a "no" for every reason not to publish, never an error; a reserve
     # that is not committed (the launch raised) leaves the previous, older seq visible.
     channel = _STATS_CHANNEL
     stats = None
     if channel is not None:
-        try:
-            stats = channel.begin(p, residual.device, float(eps), capturing)
-        except Exception:  # noqa: BLE001 - publishing stats is never worth a failed call
-            stats = None
-        if stats is None:
-            _COUNTERS["stats_refused"] += 1
+        if stats_write_is_dead(p["T"], has_gate):
+            # (c0): nobody can consume this write -- do not reserve a slot and do not compile the
+            # WRITE_STATS arm in.  Not a "refusal": a refusal means the channel said no.
+            _COUNTERS["stats_skipped_dead"] += 1
+        else:
+            try:
+                stats = channel.begin(p, residual.device, float(eps), capturing)
+            except Exception:  # noqa: BLE001 - publishing stats is never worth a failed call
+                stats = None
+            if stats is None:
+                _COUNTERS["stats_refused"] += 1
     if stats is not None:
         _COUNTERS["stats_written"] += 1
         p = dict(p, stats=stats)
@@ -770,6 +1263,26 @@ def metrics() -> Dict[str, Any]:
         "band": {"t_min": _T_MIN, "t_max": _T_MAX,
                  "rpp_big": ROWS_PER_PROG_BIG, "rpp_small": ROWS_PER_PROG_SMALL,
                  "rpp_big_at": RPP_BIG_AT},
+        # The kernel-language decision, next to the capability decision: `=0` is the rollback.
+        # ``tl_calls`` / ``tl_fired`` sit next to ``mode`` so a dump can answer "did the flip
+        # actually fire?" without a second instrument (P9); they are also repeated at top
+        # level by the ``_COUNTERS`` expansion below.
+        "tl": {"switch": _TL_ENV, "mode": tl_mode(), "win_max_t": TL_WIN_MAX_T,
+               "default_on": TL_DEFAULT_ON,
+               "tl_calls": _COUNTERS["tl_calls"], "tl_fired": _COUNTERS["tl_fired"]},
+        # The fold ("L1"), next to the language decision it is mutually exclusive with.  P9 reads
+        # ``fold_calls`` here against ``hc_mix``'s ``fold_fired``: the trigger rate is
+        # ``fold_fired / fold_calls`` and the miss reasons are ``fold_materialized`` +
+        # ``fold_rejected_*``.  A capture records the folded kernel once, so the counters move
+        # at capture time and stay flat at replay -- both are "fired" evidence.
+        "fold": {"switch": _FOLD_ENV, "mode": fold_mode(), "band_t": (1, 1),
+                 "calls": _COUNTERS["fold_calls"],
+                 "materialized": _COUNTERS["fold_materialized"],
+                 "superseded": _COUNTERS["fold_superseded"],
+                 "rejected_band": _COUNTERS["fold_rejected_band"],
+                 "rejected_tl": _COUNTERS["fold_rejected_tl"],
+                 "rejected_layout": _COUNTERS["fold_rejected_layout"],
+                 "pending": _PENDING is not None},
         "probe": _PROBE_INFO,
         **{k: v for k, v in _COUNTERS.items()},
     }
@@ -777,7 +1290,8 @@ def metrics() -> Dict[str, Any]:
 
 def reset_for_tests() -> None:
     global _MODE, _ENABLED, _PROBED, _CAPTURE_SAFE, _PROBE_ACTIVE, _RETIRED_REASON
-    global _PROBE_INFO, _T_MIN, _T_MAX, _VENDOR, _WARNED, _STATS_CHANNEL
+    global _PROBE_INFO, _T_MIN, _T_MAX, _VENDOR, _WARNED, _STATS_CHANNEL, _TL, _TL_MODE
+    global _FOLD_MODE, _PENDING
     _MODE = "vendor"
     _ENABLED = False
     _PROBED = False
@@ -790,6 +1304,15 @@ def reset_for_tests() -> None:
     _VENDOR = None
     _WARNED = False
     _STATS_CHANNEL = None
+    _TL = {"grid": None, "legacy": None}
+    _TL_MODE = None
+    _FOLD_MODE = None
+    _FOLD_BAD_OVERRIDE.clear()
+    _PENDING = None
+    # A leaked A/B arm would make every later suite read an override instead of the default --
+    # the exact silent no-op ``providers/ab_override`` exists to prevent.  Test teardown always
+    # drops it; ``set_fold_for_tests`` above stays the *only* non-guarded seam.
+    _ab.clear_arms()
     for key in list(_COUNTERS):
         _COUNTERS[key] = 0
 
@@ -797,8 +1320,12 @@ def reset_for_tests() -> None:
 __all__ = [
     "HC", "H", "D", "T_MIN", "T_MAX", "DEFAULT_T_MIN",
     "ROWS_PER_PROG_BIG", "ROWS_PER_PROG_SMALL", "RPP_BIG_AT", "NUM_WARPS", "MAX_TILE_ELEMS",
-    "available", "configure", "mode", "band", "in_band", "rows_per_prog", "plan", "launch",
+    "TL_WIN_MAX_T", "available", "configure", "mode", "band", "in_band", "rows_per_prog",
+    "plan", "launch", "tl_mode", "tilelang_wins",
     "set_vendor", "vendor_available", "vendor_combine_final",
     "set_stats_channel", "stats_channel", "probe", "serve", "retire",
+    "stats_write_is_dead",
+    "fold_mode", "fold_enabled", "set_fold_for_tests", "pending", "take_pending",
+    "materialize", "clear_pending",
     "metrics", "reset_for_tests",
 ]

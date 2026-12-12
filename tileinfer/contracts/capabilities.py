@@ -4,7 +4,11 @@ The ``Capability`` values stay closed (the decision layer and its tests depend o
 tenth, ``mix.hc``, is Qwen4's fused Hyper-Connection entry mix and carries both a vendor and a
 TileInfer provider, and the fourteenth, ``hc.combine``, is the same model's final-injection
 write-back (P7, opt-in, bitwise) (``docs/acceptance.md`` §5: a capability with only one provider and no
-replacement is abstraction tax).  ``Mamba2Contract`` is a sub-contract selected through ``state.linear``; it is not a
+replacement is abstraction tax).  The sixteenth, ``spec.mtp``, is the first **optional**
+capability: a manifest lists it in ``optional_capabilities`` rather than
+``required_capabilities``, so a plan is servable without it and an explicit opt-in
+(``tileinfer plan build --opt-in spec.mtp``) is what puts it in a plan.  ``Mamba2Contract`` is
+a sub-contract selected through ``state.linear``; it is not a
 ninth capability, so adding it does not change plan routing.
 
 Why protocols and not base classes
@@ -72,6 +76,37 @@ class Capability(str, Enum):
     #: and retirable one at a time.  Its acceptance criterion is ``torch.equal``, not an ULP
     #: bound, which is a different evidence class from ``mix.hc``'s L1/L2 gates.
     HC_COMBINE = "hc.combine"
+    #: Qwen4's QSA **step-prep integer chain** (R57): the per-step, out-of-graph, pure-integer
+    #: metadata that ``qsa_indexer.build_qsa_metadata`` and ``input_adapter._prepare_gbsa``
+    #: produce -- 219 host launches per decode step in 4 runs, none of it attention arithmetic.
+    #: A separate capability for the same two reasons as ``HC_MIX`` -- hanging it off
+    #: ``attention.full`` would make ``--policy vendor_first`` switch an unrelated operator off
+    #: with it, and would give ``attention.full`` two competing providers -- plus one of its own:
+    #: this runs **once per step, outside the captured forward**, so it is the only capability
+    #: whose cost is pure host dispatch and whose acceptance criterion is a per-step ``torch.equal``
+    #: over five metadata tensors rather than anything on the critical path.
+    STEP_PREP_QSA = "step.prep.qsa"
+    #: Qwen4's **MTP speculative decoding** (``mtp.*``: 31 tensors / 1.599 GiB inside the served
+    #: checkpoint).  A separate capability for the same reason as ``HC_MIX``, plus the one that
+    #: decides its shape: it is the first **optional** capability.  Every other capability in
+    #: this enum is *required* - a plan without it is unservable.  Speculative decoding is a
+    #: performance feature with a real cost (TTFT 36 -> 51 ms at ISL 64; +67% at ISL 2048;
+    #: HBM +536 MB) and a U-class output (not bitwise: 7/8 prompts diverge at near-ties of
+    #: top1-top2 = 0.125, 7/7 reconverge within 17-56 tokens), so "the model does not need it"
+    #: must not make a plan unservable, and "the operator wants it" must be expressible in the
+    #: plan instead of an ``EXTRA_VLLM_ARGS`` string.  See ``ModelManifest.optional_capabilities``
+    #: and ``resolve.decide``'s opt-in path.  It has no vendor baseline: vLLM 0.34 cannot build
+    #: the draft for this checkpoint without the bridge shim (``bridge/qwen4_mtp_compat.py``),
+    #: so this is the gap-fill origin, not the performance-replacement one.
+    SPEC_MTP = "spec.mtp"
+    #: **Region anchor** (see ``REGION_CAPABILITIES`` below): the row a plan carries when an
+    #: operator selects Qwen4's whole decoder-layer path instead of the operator-level seams it
+    #: contains.  A region is not an operator capability - it *owns* a set of them - and this
+    #: member exists so "select the region" reuses the existing optional-capability mechanism
+    #: (``optional_capabilities`` + ``--opt-in``) instead of inventing a second selection path.
+    #: It is deliberately not one of the capabilities its region covers, so an owner row can
+    #: never cover itself; ``ProviderSpec.validate`` rejects that shape.
+    REGION_QWEN4_LAYER = "region.qwen4_layer"
 
 
 #: Stable iteration order; used by the plan writer so two runs produce identical files.
@@ -90,6 +125,9 @@ CAPABILITIES: Tuple[Capability, ...] = (
     Capability.MOE_INIT,
     Capability.MOE_FINALIZE,
     Capability.HC_COMBINE,
+    Capability.STEP_PREP_QSA,
+    Capability.SPEC_MTP,
+    Capability.REGION_QWEN4_LAYER,
 )
 
 #: Closed vocabulary for ``ProviderSpec.parallel``.  ``single`` means every parallel axis is
@@ -246,6 +284,90 @@ ROUTING_COVER_KEYS = frozenset(
 COVER_KEYS = ROUTING_COVER_KEYS
 
 
+#: The region vocabulary: **the single data source** for "what a region takes over".
+#:
+#: A *region* is a coarse ownership unit: one provider re-implements a whole model path
+#: segment (``docs/project-structure.md`` §2.1, ``docs/development-rules.md`` §0.1), so the
+#: operator-level capabilities and env-gated hooks inside that segment must give way or the
+#: same weights get two implementations ("double replacement").  Two facts per region:
+#:
+#: * ``REGION_CAPABILITIES``: the operator capabilities the region owns.  Every one of them
+#:   must be recorded in a plan as a *suppressed* row (``Selection.covered_by`` set) - never
+#:   renamed and never installed - because the plan is the only artefact the bridge reads
+#:   (``tileinfer/contracts/plan.py::Plan.validate`` is where the mutual exclusion lives, so
+#:   it applies to ``decide``, ``write`` and ``from_dict`` alike).
+#: * ``REGION_HOOKS``: the compat hooks the region also shadows.  These are exactly the hooks
+#:   that have **no capability name** of their own (signature adapters, gated metadata chains),
+#:   so a ``Capability`` cannot express them; a hook that *does* have a capability is shadowed
+#:   through ``CompatHook.capability`` + the capability claim instead of being listed twice.
+#:
+#: Both are closed: ``ProviderSpec.validate`` rejects an unknown region id at declaration time,
+#: and the declaration is data, not a new installer or a second registry.
+REGION_CAPABILITIES: Mapping[str, Tuple[Capability, ...]] = {
+    # Qwen4's decoder layer: the routed-MoE block (routed + init/finalize/down), the
+    # Hyper-Connection entry mix / final injection, and the QSA step-prep integer chain.
+    # Exactly the seven capabilities ``.work``'s layer inventory found inside one layer; the
+    # attention capabilities are *not* here because the layer delegates them (it owns the
+    # block's arithmetic, not attention), so selecting the region must not switch them off.
+    "qwen4_layer": (
+        Capability.MOE_ROUTED,
+        Capability.MOE_INIT,
+        Capability.MOE_FINALIZE,
+        Capability.MOE_DOWN,
+        Capability.HC_MIX,
+        Capability.HC_COMBINE,
+        Capability.STEP_PREP_QSA,
+    ),
+}
+
+#: Hooks a region shadows, by hook name.  Only hooks without a capability name appear here:
+#: ``qwen4_meta_fuse`` (the other owner of the QSA metadata arithmetic), the two GBSA
+#: compress/store patches (same integer chain, different call site) and ``qwen4_cann_sig``
+#: (the signature adapter every call needs).  A hook that implements a capability is shadowed
+#: through that capability's claim, so it must not be repeated here.
+REGION_HOOKS: Mapping[str, Tuple[str, ...]] = {
+    "qwen4_layer": (
+        "qwen4_cann_sig",
+        "qwen4_meta_fuse",
+        "qwen4_gbsa_compress",
+        "qwen4_gbsa_store",
+    ),
+}
+
+#: Region id -> the capability the region's own plan row carries.  Kept separate from
+#: ``REGION_CAPABILITIES`` because the anchor is an *identity* of the region (it is what a plan
+#: selects) while the covered set is *policy*; ``Plan.validate`` reads the first to find the
+#: second, and it is in this module because ``contracts/`` may not import ``providers/``.
+REGION_CAPABILITY: Mapping[str, Capability] = {
+    "qwen4_layer": Capability.REGION_QWEN4_LAYER,
+}
+
+#: Every anchor capability value; a provider that names one of these must declare ``region``.
+REGION_ANCHORS: Tuple[str, ...] = tuple(cap.value for cap in REGION_CAPABILITY.values())
+
+
+def region_for_capability(capability: str) -> str:
+    """The region id whose *anchor* capability is ``capability``, or ``""``.
+
+    ``""`` means "an operator capability": it can be covered by a region, but it is not one.
+    A closed lookup, not a string heuristic, so a typo cannot select a region.
+    """
+    for region, anchor in REGION_CAPABILITY.items():
+        if anchor.value == capability:
+            return region
+    return ""
+
+
+def region_covered_capabilities(region: str) -> Tuple[Capability, ...]:
+    """The operator capabilities a region owns (empty for an unknown id)."""
+    return REGION_CAPABILITIES.get(region, ())
+
+
+def region_shadowed_hooks(region: str) -> Tuple[str, ...]:
+    """The hooks without a capability name that a region owns (empty for an unknown id)."""
+    return REGION_HOOKS.get(region, ())
+
+
 @dataclass(frozen=True)
 class ProviderSpec:
     """A provider's declaration (L4).  Five fields are mandatory by project rule.
@@ -317,6 +439,26 @@ class ProviderSpec:
     graph_safe: bool = False
     #: Machine-readable evidence maturity, independent of the free-form ``evidence`` path.
     evidence_level: str = "declared"
+    #: **U class**: the implementation is a performance feature whose output is *not* bitwise
+    #: equal to the baseline it replaces.  ``False`` (the default) is the W class: the admission
+    #: gate is ``torch.equal``/ULP, and a difference is a defect.  A U-class provider is held to
+    #: a *quantified* criterion instead (for ``spec.mtp``: ΔPPL 0.0000% on a fixed corpus,
+    #: paired decode ΔPPL ~0.29%, divergence only at near-ties), and it may never be
+    #: ``status="default"`` without that number in ``evidence``: "same text" is not available
+    #: as a gate, so the operator has to be able to see the difference and roll back
+    #: (``TILEINFER_DISABLE_QWEN4_MTP_COMPAT=1``).  This is data, not a new mechanism: the
+    #: decision layer still only reads ``status``, and a U-class declaration with
+    #: ``status="candidate"`` cannot enter a normal plan (``docs/accuracy.md`` §7, registry §1).
+    u_class: bool = False
+    #: Region this provider owns (``REGION_CAPABILITIES``), or ``""`` for an ordinary
+    #: operator-level provider.  A non-empty value means "this provider takes over the whole
+    #: segment": the covered capabilities must be recorded as suppressed rows and their
+    #: operator providers/hooks must not be installed.  The covered set is **derived** from
+    #: this id (never declared twice), and ``validate`` rejects an unknown id, a capability
+    #: that belongs to the region it claims (self-reference), and a candidate that uses a
+    #: ``model_type`` cover - the last one because that is the ``--allow-candidates`` override
+    #: path, and a region may only ever be selected by an explicit opt-in.
+    region: str = ""
 
     def __post_init__(self) -> None:
         # A provider declaration is static data.  Validate at construction so a typo fails
@@ -368,9 +510,50 @@ class ProviderSpec:
                 "the replaced arm runs), evidence is not - without it this is a candidate, "
                 "not a default"
             )
+        self._validate_region()
+
+    def _validate_region(self) -> None:
+        """Reject the three region declarations that would double-replace silently.
+
+        The covered set is *derived* from ``REGION_CAPABILITIES`` (single data source), so a
+        provider cannot declare a different one; what is left to check is that the id exists,
+        that the provider is not claiming a capability its own region owns (self-reference:
+        the owner row would then be covered by itself), and that a candidate does not carry a
+        ``model_type`` cover - that is the one key ``resolve.decide`` uses to auto-select a
+        candidate under ``--allow-candidates``, and a region must only ever be opt-in
+        (``docs/topics/decisions.md`` §1; original ``docs/design/model_path_layer_v2_review_20261211.md`` §2.3 / R1, 已归档).
+        """
+        if not self.region:
+            if self.capability.value in REGION_ANCHORS:
+                raise ValueError(
+                    f"provider {self.name!r} declares the region anchor capability "
+                    f"{self.capability.value!r} without region=; an anchor row must name the "
+                    f"region it owns, otherwise a plan cannot tell what it covers"
+                )
+            return
+        if self.region not in REGION_CAPABILITIES:
+            raise ValueError(
+                f"provider {self.name!r} names unknown region {self.region!r}; "
+                f"known: {sorted(REGION_CAPABILITIES)}"
+            )
+        anchor = REGION_CAPABILITY[self.region]
+        covered = {cap.value for cap in REGION_CAPABILITIES[self.region]}
+        if self.capability is not anchor or self.capability.value in covered:
+            raise ValueError(
+                f"provider {self.name!r} declares region {self.region!r} but its capability "
+                f"{self.capability.value!r} is one the region covers (self-reference); a "
+                f"region owner must declare the region anchor {anchor.value!r} instead"
+            )
+        if self.status == "candidate" and "model_type" in self.covers:
+            raise ValueError(
+                f"region provider {self.name!r} must not cover model_type: that is the key "
+                "resolve.decide uses to auto-select a candidate under --allow-candidates, "
+                "and a region may only enter a plan through an explicit opt-in "
+                "(--opt-in / TILEINFER_OPT_IN)"
+            )
 
     def as_dict(self) -> Dict[str, Any]:
-        return {
+        data: Dict[str, Any] = {
             "capability": self.capability.value,
             "name": self.name,
             "impl": self.impl,
@@ -390,4 +573,11 @@ class ProviderSpec:
             "install_actions": [action.as_dict() for action in self.install_actions],
             "graph_safe": self.graph_safe,
             "evidence_level": self.evidence_level,
+            "u_class": bool(self.u_class),
         }
+        # Omit the default so every existing declaration keeps its byte-identical shape
+        # (doctor output and the provider audit are compared in tests).
+        if self.region:
+            data["region"] = self.region
+        return data
+

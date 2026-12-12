@@ -10,7 +10,7 @@ from typing import Optional
 
 from ..contracts.plan import Plan
 from ..manifests import MANIFESTS, manifest_for_checkpoint
-from ..resolve.decide import POLICIES, decide
+from ..resolve.decide import OPT_IN_ENV, POLICIES, decide, split_opt_in
 from ..resolve.probe import probe
 
 
@@ -33,9 +33,25 @@ def build(args: argparse.Namespace) -> int:
         pp_size=args.pp,
     )
     allow_candidates = bool(getattr(args, "allow_candidates", False))
-    plan, report = decide(
-        manifest, env, policy=args.policy, allow_candidates=allow_candidates
-    )
+    # ``--opt-in`` is the plan-expressible form of "off by default": an optional capability
+    # (today only ``spec.mtp``) is never selected implicitly, so the flag is also the only way
+    # to prove the default-off path.  The environment is the fallback, not the primary input:
+    # a start script exports ``TILEINFER_OPT_IN`` and rebuilds the plan with the same list, so
+    # the parent process (which recomputes the decision) and the children (which load the file)
+    # cannot disagree.
+    raw_opt_in = getattr(args, "opt_in", None)
+    opt_in = split_opt_in(raw_opt_in if raw_opt_in is not None else os.environ.get(OPT_IN_ENV))
+    try:
+        plan, report = decide(
+            manifest,
+            env,
+            policy=args.policy,
+            allow_candidates=allow_candidates,
+            opt_in=opt_in,
+        )
+    except ValueError as exc:
+        print(f"cannot build a plan: {exc}", file=sys.stderr)
+        return 2
     if allow_candidates:
         # A bring-up plan is marked as such, and it stays ``servable=false``: the flag only
         # puts declared candidates into the plan so ``impl_table`` can install them for the
@@ -101,6 +117,16 @@ def main(argv: Optional[list] = None) -> int:
         help=(
             "explicit bring-up: select declared candidates (plan stays servable=false and "
             "records instrumentation.bringup=true)"
+        ),
+    )
+    p_build.add_argument(
+        "--opt-in",
+        default=None,
+        metavar="CAP[,CAP]",
+        help=(
+            "comma-separated optional capabilities the plan should select (today: spec.mtp). "
+            f"Absent means off, and {OPT_IN_ENV} is the fallback so a start script's rebuild "
+            "matches what the engine process decides"
         ),
     )
     for axis, flag in (("tp", "--tp"), ("ep", "--ep"), ("dp", "--dp"), ("pp", "--pp")):

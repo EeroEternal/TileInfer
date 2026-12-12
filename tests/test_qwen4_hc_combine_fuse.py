@@ -539,7 +539,7 @@ def _arm_serve(monkeypatch, channel_obj=None):
 def test_serve_publishes_after_the_gates_and_commits_the_output(on_npu, monkeypatch) -> None:
     channel.arm(t_max=channel.DEFAULT_T_MAX, strict=False)
     seen = _arm_serve(monkeypatch, channel)
-    out = kernel.serve(*_tensors(), 4, 1e-6)
+    out = kernel.serve(*_tensors(), 4, 1e-6, has_gate=True)
     assert seen["launch"] == 1
     assert seen["stats"] is not None, "an armed channel must be offered to the kernel"
     assert channel.metrics()["fused_writes"] == 1
@@ -554,7 +554,7 @@ def test_serve_never_publishes_when_the_channel_is_not_armed(on_npu, monkeypatch
     # "Fuse off is stage 1 verbatim": the provider is not even given a channel, so no sum is
     # computed and nothing but the two original outputs exists.
     seen = _arm_serve(monkeypatch, None)
-    kernel.serve(*_tensors(), 4, 1e-6)
+    kernel.serve(*_tensors(), 4, 1e-6, has_gate=True)
     assert seen["launch"] == 1
     assert seen["has_stats_key"] is False and seen["stats"] is None
     assert kernel.metrics()["stats_written"] == 0
@@ -564,7 +564,7 @@ def test_serve_never_publishes_when_the_channel_is_not_armed(on_npu, monkeypatch
 def test_serve_does_not_publish_when_the_module_eps_was_unreadable(on_npu, monkeypatch) -> None:
     channel.arm(t_max=channel.DEFAULT_T_MAX)
     seen = _arm_serve(monkeypatch, channel)
-    kernel.serve(*_tensors(), 4, -1.0)
+    kernel.serve(*_tensors(), 4, -1.0, has_gate=True)
     assert seen["stats"] is None
     assert kernel.metrics()["stats_refused"] == 1
     assert channel.metrics()["fused_eps_missing"] == 1
@@ -574,7 +574,7 @@ def test_a_delegated_call_never_writes_the_channel(on_npu, monkeypatch) -> None:
     channel.arm(t_max=channel.DEFAULT_T_MAX)
     seen = _arm_serve(monkeypatch, channel)
     kernel.configure("auto", t_min=4096)          # out of band -> the vendor serves
-    kernel.serve(*_tensors(), 4, 1e-6)
+    kernel.serve(*_tensors(), 4, 1e-6, has_gate=True)
     assert seen["launch"] == 0
     assert channel.metrics()["fused_writes"] == 0
     assert kernel.metrics()["fallback_band"] == 1
@@ -593,11 +593,152 @@ def test_a_kernel_error_aborts_the_write(on_npu, monkeypatch) -> None:
     kernel._PROBED = True
     kernel._CAPTURE_SAFE = True
     kernel.set_stats_channel(channel)
-    kernel.serve(*_tensors(), 4, 1e-6)
+    kernel.serve(*_tensors(), 4, 1e-6, has_gate=True)
     assert kernel.metrics()["stats_aborted"] == 1
     assert kernel.metrics()["stats_written"] == 0
     assert channel.metrics()["fused_writes"] == 0
     assert channel.metrics()["fused_aborts"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# (c0): the write is skipped per *site*, not per shape
+# --------------------------------------------------------------------------- #
+#: Gated decode-band shapes: ``KS == 8``, so the stats kernel also emits ``injection`` and
+#: ``HC.mix`` never asks the channel (``qwen4_hc.py:1076``).  The write is dead.
+DEAD_SHAPES = (2, 4, 8, 16, 127)
+
+
+class _SpyChannel:
+    """Records whether the provider even asked for a slot."""
+
+    def __init__(self) -> None:
+        self.begins = 0
+
+    def begin(self, plan, device, eps, capturing):  # noqa: ANN001 - the duck-typed surface
+        self.begins += 1
+        return None
+
+
+def test_the_dead_write_predicate_is_per_site_not_per_shape() -> None:
+    # Gated decode band: dead.  The gate-less final mixer is a real consumer and keeps writing.
+    for t in DEAD_SHAPES:
+        assert kernel.stats_write_is_dead(t, True) is True
+    assert kernel.stats_write_is_dead(1, True) is False        # vector path, outside the band
+    assert kernel.stats_write_is_dead(128, True) is False      # KS == 1: prefill
+    assert kernel.stats_write_is_dead(3840, True) is False
+    for t in (1, 2, 8, 16, 127, 128, 3840):
+        assert kernel.stats_write_is_dead(t, False) is False, "no gate => a real consumer"
+    # It is the consumer's own predicate, not a copy of it.
+    for t in (2, 8, 16, 127, 128, 3840):
+        for has_gate in (True, False):
+            expected = has_gate and t >= 2 and not mix_kernel.stats_is_rstd_only(t, has_gate)
+            assert kernel.stats_write_is_dead(t, has_gate) is bool(expected)
+
+
+@pytest.mark.parametrize("rows", DEAD_SHAPES)
+def test_a_gated_decode_site_never_even_reserves_a_slot(on_npu, monkeypatch, rows) -> None:
+    spy = _SpyChannel()
+    seen = _arm_serve(monkeypatch, spy)
+    kernel.serve(*_tensors(rows), 4, 1e-6, has_gate=True)
+    assert seen["launch"] == 1 and seen["has_stats_key"] is False
+    assert spy.begins == 0, "a dead write must not be allocated, reserved or issued"
+    assert kernel.metrics()["stats_skipped_dead"] == 1
+    assert kernel.metrics()["stats_written"] == 0
+    assert kernel.metrics()["stats_refused"] == 0, "skipped is not refused"
+
+
+def test_the_armed_channel_identity_is_written_plus_skipped_plus_refused(on_npu, monkeypatch):
+    """``c1045d6e`` changed the invariant: ``written == ours`` is no longer the whole story.
+
+    While the channel is armed, every ``ours_calls`` call must be accounted for by exactly one
+    of *written* (the kernel published), *skipped_dead* (nobody can consume it at this site) or
+    *refused* (the channel said no).  A test that still asserts ``stats_written == ours_calls``
+    fails the moment a gated decode-band site is in the mix -- which is the production decode
+    case this change exists for.
+    """
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    _arm_serve(monkeypatch, channel)
+    kernel.serve(*_tensors(8), 4, 1e-6, has_gate=True)    # gated decode site: dead write
+    kernel.serve(*_tensors(8), 4, 1e-6, has_gate=False)   # final mixer: real consumer
+    m = kernel.metrics()
+    assert (m["ours_calls"], m["stats_written"], m["stats_skipped_dead"],
+            m["stats_refused"]) == (2, 1, 1, 0)
+    assert (m["stats_written"] + m["stats_skipped_dead"] + m["stats_refused"]
+            == m["ours_calls"])
+
+
+@pytest.mark.parametrize("rows", (1, 2, 8, 16, 127, 128, 3840))
+def test_the_gate_less_final_mixer_keeps_its_only_rstd_source(on_npu, monkeypatch, rows) -> None:
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    seen = _arm_serve(monkeypatch, channel)
+    kernel.serve(*_tensors(rows), 4, 1e-6, has_gate=False)
+    assert seen["stats"] is not None, "the gate-less site consumes this write at every T >= 2"
+    assert kernel.metrics()["stats_written"] == 1
+    assert kernel.metrics()["stats_skipped_dead"] == 0
+    assert channel.metrics()["fused_writes"] == 1
+
+
+@pytest.mark.parametrize("rows", (128, 3840))
+def test_a_gated_prefill_site_still_writes_and_its_mix_still_hits(on_npu, monkeypatch,
+                                                                  rows) -> None:
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    seen = _arm_serve(monkeypatch, channel)
+    out = kernel.serve(*_tensors(rows), 4, 1e-6, has_gate=True)
+    assert seen["stats"] is not None
+    assert kernel.metrics()["stats_written"] == 1
+    rstd, why = channel.try_consume(out, rows, HC, GD, 1e-6)
+    assert why == "hit" and rstd is not None
+    assert channel.metrics()["fused_hits"] == 1
+
+
+def test_serve_refuses_to_guess_the_gate_presence() -> None:
+    # No silent ``has_gate=False``: an old 5-argument caller must fail loudly.
+    with pytest.raises(TypeError):
+        kernel.serve(*_tensors(16), 4, 1e-6)
+
+
+@pytest.mark.parametrize("rows,has_gate", [
+    (1, True), (2, True), (4, True), (8, True), (16, True), (127, True), (128, True),
+    (3840, True), (2, False), (16, False), (127, False),
+])
+def test_skipping_the_write_changes_only_the_stats_slot(on_npu, monkeypatch, rows,
+                                                        has_gate) -> None:
+    """The plain combine is untouched: same plan (hence same kernel), same output tensor.
+
+    The real bitwise check is device-only (``test_qwen4_hc_combine_fuse_device``: both
+    ``WRITE_STATS`` on and off are ``torch.equal`` to the vendor operator); what can be pinned
+    on CPU is that every argument that shapes ``out`` is identical and the only difference is
+    the extra stats slot, whose kernel block stores to the channel buffer and nothing else.
+    """
+    residual, block, injection = _tensors(rows)
+
+    def run(channel_obj):
+        seen = {}
+
+        def fake_launch(res, blk, inj, p):
+            plan = {k: v for k, v in p.items() if k != "stats"}
+            seen["plan"], seen["has_stats"] = plan, "stats" in p
+            return res
+
+        monkeypatch.setattr(kernel, "launch", fake_launch)
+        monkeypatch.setattr(kernel, "available", lambda: (True, "ok"))
+        kernel.configure("ours")
+        kernel.set_vendor(lambda r, b, i, hc: r.new_empty(r.shape))
+        kernel._PROBED = True
+        kernel._CAPTURE_SAFE = True
+        kernel.set_stats_channel(channel_obj)
+        out = kernel.serve(residual, block, injection, 4, 1e-6, has_gate=has_gate)
+        return out, seen
+
+    channel.arm(t_max=channel.DEFAULT_T_MAX)
+    armed_out, armed = run(channel)
+    dark_out, dark = run(None)
+
+    assert armed["plan"] == dark["plan"]
+    assert armed_out is dark_out, "the same plan and inputs reach the same kernel"
+    expected_stats = not kernel.stats_write_is_dead(rows, has_gate)
+    assert armed["has_stats"] is expected_stats
+    assert dark["has_stats"] is False
 
 
 # --------------------------------------------------------------------------- #

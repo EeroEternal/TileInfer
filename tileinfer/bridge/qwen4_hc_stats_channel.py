@@ -442,9 +442,9 @@ def _shape(reason: str) -> Tuple[None, str]:
     return None, reason
 
 
-def try_consume(x: torch.Tensor, rows: int, hc: int, gd: int,
-                eps: float) -> Tuple[Optional[torch.Tensor], str]:
-    """``(rstd[T, hc] fp32 or None, reason)``.  ``None`` means "compute it in ``mix``"."""
+def _consume(x: torch.Tensor, rows: int, hc: int, gd: int,
+             eps: float) -> Tuple[Optional[_Slot], str]:
+    """Run the whole stamp protocol once and consume the write on success."""
     if not _ARMED:
         _COUNTERS["fused_unarmed"] += 1
         return None, "unarmed"
@@ -481,8 +481,17 @@ def try_consume(x: torch.Tensor, rows: int, hc: int, gd: int,
             _COUNTERS["fused_strict_mismatches"] += 1
             return _stale(f"device_stamp({got}!={slot.written_seq})")
     slot.consumed_seq = slot.written_seq
+    return slot, "hit"
+
+
+def try_consume(x: torch.Tensor, rows: int, hc: int, gd: int,
+                eps: float) -> Tuple[Optional[torch.Tensor], str]:
+    """``(rstd[T, hc] fp32 or None, reason)``.  ``None`` means "compute it in ``mix``"."""
+    slot, why = _consume(x, rows, hc, gd, eps)
+    if slot is None:
+        return None, why
     _COUNTERS["fused_hits"] += 1
-    return buf, "hit"
+    return slot.rstd[:int(rows)], "hit"
 
 
 # --------------------------------------------------------------------------- #

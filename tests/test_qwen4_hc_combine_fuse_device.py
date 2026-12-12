@@ -361,7 +361,7 @@ def test_capture_and_two_replays_are_bitwise_and_keep_the_stamp() -> None:
     holder = {}
 
     def one_call():
-        holder["out"] = kernel.serve(res, blk, inj, HC, EPS)
+        holder["out"] = kernel.serve(res, blk, inj, HC, EPS, has_gate=True)
 
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())
@@ -400,7 +400,7 @@ def test_torch_compile_fullgraph_accepts_the_surface_and_stays_bitwise() -> None
     _arm_stage1(with_channel=True)
 
     fn = torch.compile(
-        lambda r, b, i: torch.ops.tileinfer.hc_combine_final(r, b, i, HC, EPS),
+        lambda r, b, i: torch.ops.tileinfer.hc_combine_final(r, b, i, HC, True, EPS),
         fullgraph=True, dynamic=False,
     )
     out = fn(res, blk, inj)
@@ -464,7 +464,7 @@ def test_with_the_channel_dark_the_combine_is_the_stage_1_operator() -> None:
     ref = _vendor_combine()(res, blk, inj, HC)
     torch.npu.synchronize()
     _arm_stage1(with_channel=False)                     # stage 1, no channel injected
-    out = kernel.serve(res, blk, inj, HC, EPS)
+    out = kernel.serve(res, blk, inj, HC, EPS, has_gate=True)
     torch.npu.synchronize()
     assert torch.equal(ref, out)
     assert kernel.metrics()["stats_written"] == 0

@@ -109,6 +109,16 @@ _STATE: Dict[str, Any] = {
 
 _ORIGINAL_LOAD: Any = None
 _PATCHED_CLASS: Any = None
+#: Problems already emitted at WARNING in this process.  The adapted call is on the hot path;
+#: the evidence for a failed adaptation must not be repeated once per call.
+_WARNED: Dict[str, bool] = {}
+
+
+def _warn_once(key: str, message: str) -> None:
+    """Record ``reason`` and emit one WARNING per distinct problem.  Never raises."""
+    _STATE["reason"] = message
+    _WARNED[key] = True
+    _emit(f"cann_sig adapter: {message}", warning=True)
 
 
 @dataclass(frozen=True)
@@ -317,8 +327,16 @@ def _make_adapter(original: Any, arity: int, sig: Signature) -> Any:
             return original(*args, **kwargs)
         try:
             new_args, action = adapt_positional(sig, arity, args)
-        except Exception:  # noqa: BLE001 - includes CannotAdapt; never rewrite a guess
+        except Exception as exc:  # noqa: BLE001 - includes CannotAdapt; never rewrite a guess
             _bump("errors")
+            # Keep the fail-open *behaviour* (pybind raises the authentic TypeError) but stop
+            # swallowing the *evidence*: one WARNING per process, then silence.
+            if not _WARNED.get("cannot_adapt"):
+                _warn_once(
+                    "cannot_adapt",
+                    f"cannot adapt {sig.name} (binding_arity={arity} schema_slots={sig.slots} "
+                    f"args={len(args)}): {type(exc).__name__}: {exc}; vendor path continues",
+                )
             return original(*args, **kwargs)  # pybind raises the authentic TypeError
         if action == "padded":
             _bump("padded_calls")
@@ -343,8 +361,25 @@ def _adapt_module(module: Any, op_name: str, sig: Signature) -> Any:
         return module
     arity = parse_native_arity(getattr(original, "__doc__", "") or "")
     if arity < 0:
+        # The silent exit that hid "installed but doing nothing" (R28 §4(c)): record why and
+        # say it once instead of returning a module nobody can tell is unadapted.
+        _STATE["errors"] = int(_STATE.get("errors") or 0) + 1
+        if not _WARNED.get("arity_unparsed"):
+            _warn_once(
+                "arity_unparsed",
+                f"cannot parse native arity for {op_name}; signature adaptation disabled",
+            )
         return module
     _STATE["native_arity"] = arity
+    # The wrapper calls this binding with ``sig.slots + 1`` positional values (the vendor op
+    # derives one extra, metadataSize).  A binding built by a different CANN tree is one short;
+    # say so once, so "the adapter is armed and will trim" is visible in the log.
+    if arity != sig.slots + 1 and not _WARNED.get("arity_mismatch"):
+        _warn_once(
+            "arity_mismatch",
+            f"arity mismatch op={op_name}: binding_arity={arity} schema_slots={sig.slots} "
+            f"wrapper_args={sig.slots + 1}; trim armed",
+        )
     adapter = _make_adapter(original, arity, sig)
     try:
         cache = getattr(module, "_cache", None)

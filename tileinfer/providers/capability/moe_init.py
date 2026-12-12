@@ -79,6 +79,7 @@ Layering: L4 (``providers/``) -- torch + triton only, never vllm/vllm-ascend.  T
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -295,6 +296,30 @@ def plan(x: torch.Tensor, topk_ids: torch.Tensor, active_num: int,
 # --------------------------------------------------------------------------- #
 # launch / vendor
 # --------------------------------------------------------------------------- #
+#: TileLang carrier (2026-12-11 port, ``providers/capability/moe_init_tl.py``).  **Default OFF**:
+#: with the variable unset/0 ``launch`` runs the Triton kernel below unchanged; ``=1`` routes it
+#: through the TileLang kernel for every shape that carrier can frame.  Read once per process.
+_TL_ENV = "TILEINFER_QWEN4_MOE_INIT_TL"
+_TL_TRUE = {"1", "true", "yes", "on"}
+_TL: Any = None
+
+
+def _tilelang_carrier() -> Optional[Any]:
+    global _TL
+    if _TL is None:
+        if os.environ.get(_TL_ENV, "").strip().lower() in _TL_TRUE:
+            try:
+                from . import moe_init_tl as mod
+
+                _TL = mod if mod.available() else False
+            except Exception as exc:  # pragma: no cover - import-time only
+                _log.warning("moe_init_tl unavailable (%s); staying on Triton", exc)
+                _TL = False
+        else:
+            _TL = False
+    return _TL or None
+
+
 def launch(x: torch.Tensor, topk_ids: torch.Tensor, expert_num: int) -> Tuple[
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the band kernel.  Caller has already checked :func:`plan`.
@@ -303,6 +328,10 @@ def launch(x: torch.Tensor, topk_ids: torch.Tensor, expert_num: int) -> Tuple[
     graph capture they come from the caching allocator's capture pool, and the install probe's
     capture/replay self-test is what proves that this is replayable before the feature is armed.
     """
+    tl_impl = _tilelang_carrier()
+    if tl_impl is not None and tl_impl.supported(x, topk_ids, expert_num):
+        return tl_impl.launch(x, topk_ids, expert_num)
+
     p = plan(x, topk_ids, int(x.shape[0]) * int(topk_ids.shape[1]), expert_num)
     if p is None:  # pragma: no cover - callers check first
         raise ValueError("launch() called outside the band")
@@ -609,7 +638,7 @@ def metrics() -> Dict[str, Any]:
 
 
 def reset_for_tests() -> None:
-    global _MODE, _ENABLED, _PROBED, _CAPTURE_SAFE, _PROBE_ACTIVE, _RETIRED_REASON
+    global _MODE, _ENABLED, _PROBED, _CAPTURE_SAFE, _PROBE_ACTIVE, _RETIRED_REASON, _TL
     global _PROBE_INFO, _WARNED
     _MODE = "vendor"
     _ENABLED = False
@@ -619,6 +648,7 @@ def reset_for_tests() -> None:
     _RETIRED_REASON = ""
     _PROBE_INFO = {}
     _WARNED = False
+    _TL = None
     for key in list(_COUNTERS):
         _COUNTERS[key] = 0
 

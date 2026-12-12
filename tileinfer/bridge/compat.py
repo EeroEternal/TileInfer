@@ -28,6 +28,7 @@ symbol                        old location                             new locat
                                                                        (added back in 0.34 as a
                                                                        re-export of routed_experts)
 ``AscendUnquantizedFusedMoEMethod``  vllm_ascend.ops.fused_moe.fused_moe  vllm_ascend.ops.fused_moe.routed_experts
+``RoutedExperts`` / ``FusedMoE``  (upstream MoE containers, for the entry-point probe)
 ``NemotronHConfig``           vllm.transformers_utils.configs.nemotron_h  *removed* (transformers owns it)
 ============================  =======================================  ==============================
 """
@@ -74,6 +75,14 @@ CANDIDATES: Dict[str, Tuple[Tuple[str, str], ...]] = {
     "NemotronHConfig": (
         ("vllm.transformers_utils.configs.nemotron_h", "NemotronHConfig"),
         ("transformers.models.nemotron_h.configuration_nemotron_h", "NemotronHConfig"),
+    ),
+    "RoutedExperts": (
+        ("vllm.model_executor.layers.fused_moe.routed_experts", "RoutedExperts"),
+        ("vllm.model_executor.layers.fused_moe", "RoutedExperts"),
+    ),
+    "FusedMoE": (
+        ("vllm.model_executor.layers.fused_moe.layer", "FusedMoE"),
+        ("vllm.model_executor.layers.fused_moe", "FusedMoE"),
     ),
     "UnquantizedFusedMoEMethod": (
         ("vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method",

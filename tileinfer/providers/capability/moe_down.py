@@ -41,6 +41,8 @@ Layering: L4 (``providers/``) - torch + triton only, never vllm/vllm-ascend.  Th
 
 from __future__ import annotations
 
+import logging
+import os
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -216,41 +218,6 @@ if _TRITON_AVAILABLE:
                  mask=rm[:, None])
         _zero_pad_rows(OUT, total, S, s, e, N, BN, 1, PAD_COLS)
 
-    @triton.jit
-    def _moe_down_wide(W, X, CNT, OUT, NS: tl.constexpr, PER_E: tl.constexpr,
-                       K: tl.constexpr, N: tl.constexpr, NE: tl.constexpr,
-                       BN: tl.constexpr, BK: tl.constexpr, S: tl.constexpr,
-                       PAD_COLS: tl.constexpr):
-        """16 < S <= 32: at most two 16-row tiles (worst case: every slot in one expert).
-
-        The round loop is **outside** the K loop on purpose: two live [16, BN] accumulators do
-        not fit the UB budget at BN=1024 (plan 10.1).  The price - an expert with cnt > 16 has
-        its weight tile streamed twice - is why this branch uses BN=512 and why the band stops
-        at 32 (plan 10.3).
-        """
-        pid = tl.program_id(0)
-        e = pid // NS
-        s = pid % NS
-        eid, row0, cnt, total = _decode_pack(CNT, e, NE)
-        base = eid.to(tl.int64) * PER_E + s * BN
-        rr = tl.arange(0, 16)
-        n = tl.arange(0, BN)
-
-        rm0 = rr < cnt
-        xr0 = tl.minimum(row0 + rr, S - 1)
-        acc0 = _dot_round(W, X, base, xr0, rm0, s, tl.zeros([16, BN], tl.float32),
-                          K, N, BN, BK)
-        tl.store(OUT + xr0[:, None] * N + s * BN + n[None, :], acc0.to(tl.bfloat16),
-                 mask=rm0[:, None])
-
-        rm1 = (16 + rr) < cnt
-        xr1 = tl.minimum(row0 + 16 + rr, S - 1)
-        acc1 = _dot_round(W, X, base, xr1, rm1, s, tl.zeros([16, BN], tl.float32),
-                          K, N, BN, BK)
-        tl.store(OUT + xr1[:, None] * N + s * BN + n[None, :], acc1.to(tl.bfloat16),
-                 mask=rm1[:, None])
-        _zero_pad_rows(OUT, total, S, s, e, N, BN, 2, PAD_COLS)
-
 
 # --------------------------------------------------------------------------- #
 # static plan (never reads a device value)
@@ -320,8 +287,37 @@ def vendor_grouped_matmul(x: torch.Tensor, w: torch.Tensor, counts: torch.Tensor
     )[0]
 
 
+#: TileLang carrier (2026-12-11 port, ``providers/capability/moe_down_tl.py``).  **Default OFF**:
+#: with the variable unset/0 ``launch`` runs the Triton kernel below unchanged; ``=1`` routes it
+#: through the TileLang kernel for every shape that carrier can frame.  Read once per process.
+_log = logging.getLogger("tileinfer.providers.moe_down")
+_TL_ENV = "TILEINFER_QWEN4_MOE_DOWN_TL"
+_TL_TRUE = {"1", "true", "yes", "on"}
+_TL: Any = None
+
+
+def _tilelang_carrier() -> Optional[Any]:
+    global _TL
+    if _TL is None:
+        if os.environ.get(_TL_ENV, "").strip().lower() in _TL_TRUE:
+            try:
+                from . import moe_down_tl as mod
+
+                _TL = mod if mod.available() else False
+            except Exception as exc:  # pragma: no cover - import-time only
+                _log.warning("moe_down_tl unavailable (%s); staying on Triton", exc)
+                _TL = False
+        else:
+            _TL = False
+    return _TL or None
+
+
 def launch(x: torch.Tensor, w: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
     """Run the band kernel described by :func:`plan`.  Caller has already checked the plan."""
+    tl_impl = _tilelang_carrier()
+    if tl_impl is not None and tl_impl.supported(x, w, counts):
+        return tl_impl.launch(x, w, counts)
+
     p = plan(x, w, counts)
     if p is None:  # pragma: no cover - callers check first
         raise ValueError("launch() called outside the band")
@@ -329,10 +325,9 @@ def launch(x: torch.Tensor, w: torch.Tensor, counts: torch.Tensor) -> torch.Tens
     out = torch.empty((s, N), dtype=torch.bfloat16, device=x.device)
     knobs = dict(NS=p["NS"], PER_E=PER_E, K=K, N=N, NE=E, BN=p["BN"], BK=p["BK"], S=s,
                  PAD_COLS=256, num_stages=NUM_STAGES)
-    if p["kernel"] == "main":
-        _moe_down_main[(p["P"],)](w, x, counts, out, **knobs)
-    else:
-        _moe_down_wide[(p["P"],)](w, x, counts, out, **knobs)
+    if p["kernel"] != "main":  # pragma: no cover - ``BAND_MAIN_S == BAND_WIDE_S`` makes it empty
+        raise RuntimeError(f"moe_down: unreachable band kernel {p['kernel']!r}")
+    _moe_down_main[(p["P"],)](w, x, counts, out, **knobs)
     return out
 
 
@@ -525,7 +520,7 @@ def metrics() -> Dict[str, Any]:
 
 
 def reset_for_tests() -> None:
-    global _ENABLED, _PROBED, _CAPTURE_SAFE, _PROBE_ACTIVE, _RETIRED_REASON
+    global _ENABLED, _PROBED, _CAPTURE_SAFE, _PROBE_ACTIVE, _RETIRED_REASON, _TL
     global _CONSECUTIVE_FAILURES, _PROBE_INFO, _VENDOR_READY
     _ENABLED = False
     _PROBED = False
@@ -535,6 +530,7 @@ def reset_for_tests() -> None:
     _CONSECUTIVE_FAILURES = 0
     _PROBE_INFO = {}
     _VENDOR_READY = False
+    _TL = None
     for key in list(_COUNTERS):
         _COUNTERS[key] = 0
 

@@ -25,6 +25,7 @@ counters (same split as P1's ``bridge/qwen4_hc.py``).
 from __future__ import annotations
 
 import inspect
+import os
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -74,6 +75,74 @@ _LOCATOR = '''    # ---------------- G2 locator (generated; the body below is th
 '''
 
 _BUILD_ERROR: Optional[str] = None
+
+# --------------------------------------------------------------------------------------------
+# the TileLang arm (``gbsa_qsa_tl``), **off by default**
+# --------------------------------------------------------------------------------------------
+#: One switch for both kernels here (the prefix and the compressor): they are the same seam.
+#:
+#: **Default OFF, and it stays off for now** (policy review 2026-12-11,
+#: ``docs/topics/step_ledger.md``).  Both kernels lose every measured case:
+#: ``prefix.16req`` 2.274x, ``g2.decode`` 1.433x, ``g2.prefill`` 1.382x Triton
+#: (``.work/qwen4/tl_port/bench_stage_kernels.json``, 11 rounds x 100 graph replays), so there is
+#: no shape to default on and wiring the loser would be a regression.
+#:
+#: This is **not** an acceptable end state.  The residual-Triton table in that note carries the
+#: root cause (a cross-block phase dependency: the prefix cumsum must finish before the locator
+#: reads it, and the locator is a per-program binary search -- ``docs/optimization-registry.md``
+#: §2.7.3 rejects the flat-grid recipe here), the route (multi-kernel TileLang with a GM
+#: intermediate between the two phases, or AscendC if TileLang cannot express phase 2 efficiently)
+#: and the dated gate that retires the Triton kernel.  ``=1`` stays as the A/B arm of that rewrite.
+TL_ENV = "TILEINFER_QWEN4_GBSA_TL"
+_TRUE = ("1", "true", "yes", "on")
+
+_TL: Dict[str, Any] = {
+    "module": None,
+    "error": "",
+    "calls": 0,
+    "tl_calls": 0,
+    "fallbacks": 0,
+    "fallback_reason": "",
+}
+
+
+def tl_enabled(tl: Optional[bool] = None) -> bool:
+    """Is the TileLang arm selected for this call?  Default **off**, unparseable = off."""
+    if tl is not None:
+        return bool(tl)
+    return os.environ.get(TL_ENV, "").strip().lower() in _TRUE
+
+
+def tl_module():
+    """The TileLang arm module, imported on first use; ``None`` (plus a reason) if unavailable."""
+    if _TL["module"] is not None or _TL["error"]:
+        return _TL["module"]
+    try:
+        from . import gbsa_qsa_tl as module
+
+        ok, why = module.available()
+        if not ok:
+            _TL["error"] = why
+            return None
+        _TL["module"] = module
+    except Exception as exc:  # noqa: BLE001 - fail closed, publish the reason
+        _TL["error"] = f"{type(exc).__name__}: {exc}"
+        return None
+    return _TL["module"]
+
+
+def tl_state() -> Dict[str, Any]:
+    """Which arm ran, and why.  Read by the tests and by the ``tileinfer plan:`` line."""
+    return {
+        "switch": TL_ENV,
+        "enabled": tl_enabled(),
+        "module": None if _TL["module"] is None else _TL["module"].__name__,
+        "error": _TL["error"],
+        "calls": _TL["calls"],
+        "tl_calls": _TL["tl_calls"],
+        "fallbacks": _TL["fallbacks"],
+        "fallback_reason": _TL["fallback_reason"],
+    }
 
 
 def strip_decorators(src: str) -> str:
@@ -173,7 +242,8 @@ PREFIX_BLOCK = 256
 _PREFIX_TORCH_ONLY = False
 
 
-def group_prefix(query_start_loc: torch.Tensor, ratio: int) -> torch.Tensor:
+def group_prefix(query_start_loc: torch.Tensor, ratio: int,
+                 tl: Optional[bool] = None) -> torch.Tensor:
     """**Inclusive** cumsum of ``ceil(L_r / ratio)`` - the grid's own ordering, on device.
 
     Inclusive rather than exclusive so a zero-length request (``P[i] == P[i-1]``) can never be
@@ -185,6 +255,21 @@ def group_prefix(query_start_loc: torch.Tensor, ratio: int) -> torch.Tensor:
     locator's total overhead.  The kernel also removes three temporary allocations.
     """
     num_requests = query_start_loc.numel() - 1
+    if tl_enabled(tl) and num_requests > 0 and num_requests <= PREFIX_BLOCK \
+            and query_start_loc.device.type == "npu":
+        module = tl_module()
+        if module is not None:
+            try:
+                out = module.group_prefix_tl(query_start_loc, ratio)
+            except Exception as exc:  # noqa: BLE001 - fail closed onto the Triton arm
+                _TL["fallbacks"] += 1
+                _TL["fallback_reason"] = f"{type(exc).__name__}: {exc}"
+            else:
+                _TL["tl_calls"] += 1
+                return out
+        else:
+            _TL["fallbacks"] += 1
+            _TL["fallback_reason"] = f"tilelang arm unavailable: {_TL['error']}"
     if (_PREFIX_TORCH_ONLY or num_requests <= 0 or num_requests > PREFIX_BLOCK
             or query_start_loc.device.type != "npu"):   # CPU box: no triton backend
         lengths = (query_start_loc[1:] - query_start_loc[:-1]).to(torch.int64)
@@ -203,7 +288,7 @@ def launch_g2(
     norm_weight, rotary_cache, compressed_cache,
     rows: int, ratio: int, num_compressor_state_blocks: int, num_requests: int,
     vendor_source: str, mrope_h: int, mrope_w: int,
-    norm_eps: float = 1e-6, rotary_rows: int = 0,
+    norm_eps: float = 1e-6, rotary_rows: int = 0, tl: Optional[bool] = None,
 ) -> None:
     """Same launch as the vendor's fused specialization, with the G2 grid.
 
@@ -213,6 +298,40 @@ def launch_g2(
     and a hit during capture keeps the prefix kernel out of the graph, so replay would keep the
     captured values.  Cost of recomputing: ~3 us per call.
     """
+    _TL["calls"] += 1
+    if tl_enabled(tl):
+        module = tl_module()
+        if module is not None:
+            ok, why = module.supported(
+                raw_keys, raw_positions, compressor_state_cache, rope_cache,
+                compressor_state_block_table, token_to_req, query_start_loc,
+                logical_positions, compressed_slots, norm_weight, rotary_cache,
+                compressed_cache, ratio, num_requests, rotary_cache.shape[1],
+                mrope_h, mrope_w)
+            if ok:
+                try:
+                    module.launch_g2_tl(
+                        raw_keys, raw_positions, compressor_state_cache, rope_cache,
+                        compressor_state_block_table, token_to_req, query_start_loc,
+                        logical_positions, compressed_slots, norm_weight, rotary_cache,
+                        compressed_cache,
+                        rows=rows, ratio=ratio,
+                        num_compressor_state_blocks=num_compressor_state_blocks,
+                        num_requests=num_requests, rotary_dim=rotary_cache.shape[1],
+                        mrope_h=mrope_h, mrope_w=mrope_w, norm_eps=norm_eps,
+                        rotary_rows=rotary_rows)
+                except Exception as exc:  # noqa: BLE001 - fail closed onto the Triton arm
+                    _TL["fallbacks"] += 1
+                    _TL["fallback_reason"] = f"{type(exc).__name__}: {exc}"
+                else:
+                    _TL["tl_calls"] += 1
+                    return
+            else:
+                _TL["fallbacks"] += 1
+                _TL["fallback_reason"] = why
+        else:
+            _TL["fallbacks"] += 1
+            _TL["fallback_reason"] = f"tilelang arm unavailable: {_TL['error']}"
     prefix = group_prefix(query_start_loc, ratio)
     grid = -(-rows // ratio) + num_requests
     g2_kernel(vendor_source, rotary_cache.shape[1], mrope_h, mrope_w)[(grid,)](

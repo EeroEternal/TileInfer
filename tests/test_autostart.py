@@ -7,6 +7,7 @@ real ``decide``); nothing here needs a device or a live vLLM.
 from __future__ import annotations
 
 import json
+import os
 import platform
 import types
 from dataclasses import replace
@@ -14,11 +15,12 @@ from typing import Any
 
 import pytest
 
-from tileinfer.bridge import install as install_module
 from tileinfer.bridge import autostart
+from tileinfer.bridge import install as install_module
 from tileinfer.manifests import MANIFESTS, QWEN3_6
 from tileinfer.manifests.lfm3_1_7 import LFM3_1_7
 from tileinfer.manifests.muse_glimmer import MUSE_GLIMMER
+from tileinfer.manifests.qwen4 import QWEN4
 from tileinfer.resolve.probe import Environment
 
 
@@ -28,10 +30,27 @@ def _isolated(monkeypatch, tmp_path):
         autostart.PLAN_ENV,
         autostart.MANIFEST_ENV,
         autostart.POLICY_ENV,
+        autostart.OPT_IN_ENV,
         "TILEINFER_ALLOW_UNSERVABLE",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("TILEINFER_PLAN_DIR", str(tmp_path))
+    # The fake vendor environment declares vLLM/vllm-ascend 0.23.0 while the host may have a
+    # different build installed.  The version gate has its own coverage (bridge runtime gate);
+    # here it would turn every assertion about *which plan runs* into an unrelated skip.  The
+    # pinned plan is now compared field by field, versions included, so the fixture has to make
+    # the two sides describe the same machine.
+    monkeypatch.setattr(
+        install_module,
+        "_versions",
+        lambda: {
+            "vllm": "0.23.0",
+            "vllm_ascend": "0.23.0",
+            "python": platform.python_version(),
+            "torch": "2.8.0",
+        },
+    )
+    monkeypatch.setitem(install_module._STATUS, "versions", None)
     autostart.reset()
     install_module._INSTALLED = False
     yield
@@ -275,3 +294,182 @@ def test_install_without_a_plan_arms_autostart(monkeypatch):
     assert install_module.install() is False
     assert armed == ["arm"]
     assert install_module.status()["skipped"] == "unset"
+
+
+def test_mtp_same_checkpoint_is_allowed_but_external_drafts_are_not():
+    """MTP drafts with ``mtp.*`` tensors of the served checkpoint, not a second model.
+
+    The guard exists because "this layer decides for one checkpoint per process"; a spec method
+    whose draft head lives inside that same checkpoint does not violate it.  Anything naming its
+    own weights still has to be refused -- including a dict mislabelled ``method="mtp"``.
+    """
+    import types as _types
+
+    from tileinfer.bridge.autostart import _spec_is_same_checkpoint
+
+    ok = (
+        {"method": "mtp"},
+        {"method": "mtp", "num_speculative_tokens": 2},
+        _types.SimpleNamespace(method="mtp", model=None, draft_model_path=None),
+    )
+    for spec in ok:
+        assert _spec_is_same_checkpoint(spec) is True, spec
+
+    bad = (
+        {"method": "ngram"},
+        {"method": "eagle3", "model": "/models/draft"},
+        {"method": "mtp", "model": "/models/draft"},          # mislabelled external draft
+        {"method": "mtp", "draft_model_path": "/models/draft"},
+        _types.SimpleNamespace(method="mtp", model="/models/draft"),
+        _types.SimpleNamespace(
+            method="mtp",
+            model=None,
+            draft_model_path=None,
+            draft_model_config=_types.SimpleNamespace(model="/models/draft"),
+        ),
+        None,
+    )
+    for spec in bad:
+        assert _spec_is_same_checkpoint(spec) is False, spec
+
+    rejected = types.SimpleNamespace(distributed_executor_backend=None, speculative_config={"method": "ngram"})
+    assert "second decision" in autostart.unsupported_startup_reason(rejected)
+    allowed = types.SimpleNamespace(distributed_executor_backend=None, speculative_config={"method": "mtp"})
+    assert autostart.unsupported_startup_reason(allowed) == ""
+
+
+# --------------------------------------------------------------------------------------- #
+# A pinned plan file is authoritative; the recomputation is only the drift check.
+#
+# Why this section exists: in the Qwen4 bring-up the shell built a plan with
+# ``--allow-candidates`` (``mix.hc -> tileinfer.qwen4_hc_mix``) and ``activate`` recomputed
+# without the flag, so the API process applied the file and then exported a *second* plan
+# (``mix.hc -> vllm_ascend.text_gated_residual``) that every worker loaded.  One process group,
+# two plan ids, and the audited capability installed in no process that ran the model.
+# --------------------------------------------------------------------------------------- #
+
+
+def _pinned_bringup_plan(tmp_path, model: str, *, tp: int = 2, opt_in: tuple = ()):
+    """Write the plan file ``plan build --allow-candidates`` writes for the Qwen4 start."""
+    plan, _report, _manifest, _env = autostart.plan_for_checkpoint(
+        model, tp=tp, allow_candidates=True, opt_in=tuple(opt_in)
+    )
+    # These two markers are what the CLI records on top of the decision; the seam that allows
+    # an unservable bring-up plan reads ``bringup``.
+    plan.instrumentation["bringup"] = True
+    plan.instrumentation["allow_candidates"] = True
+    path = tmp_path / "serve.plan.json"
+    plan.write(str(path))
+    return plan, path
+
+
+def test_pinned_bringup_plan_is_the_plan_that_runs(tmp_path, vendor_env, monkeypatch):
+    """Same file, same plan id, same path: no second decision is written or exported.
+
+    Regression for the split that started this: the recomputation must not replace the audited
+    file, and ``--allow-candidates`` (which has no environment spelling) is replayed from the
+    file so the two sides describe the same decision.
+    """
+    calls = _spy_apply(monkeypatch)
+    model = _checkpoint(tmp_path, QWEN4.arch)
+    built, path = _pinned_bringup_plan(tmp_path, model)
+    monkeypatch.setenv(autostart.PLAN_ENV, str(path))
+
+    applied = autostart.activate(model, tp=2)
+
+    assert applied.plan_id == built.plan_id
+    assert applied.selection("mix.hc").provider == "tileinfer.qwen4_hc_mix"
+    assert applied.instrumentation.get("bringup") is True
+    assert os.environ[autostart.PLAN_ENV] == str(path), "children must load the audited file"
+    assert not list(tmp_path.glob("tileinfer-plan-*.json")), "no second plan id may be written"
+    assert autostart.active_plan() is applied
+    assert calls == ["adapters"]
+
+
+def test_pinned_plan_with_a_different_provider_fails_closed(tmp_path, vendor_env, monkeypatch):
+    """Any selection difference is a startup refusal, and the message names the difference."""
+    _spy_apply(monkeypatch)
+    model = _checkpoint(tmp_path, QWEN4.arch)
+    built, path = _pinned_bringup_plan(tmp_path, model)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    for row in payload["selections"]:
+        if row["capability"] == "mix.hc":
+            row.update(
+                provider="vllm_ascend.text_gated_residual",
+                impl="torch.ops.cann_ops_transformer.text_gated_residual",
+                source="vendor",
+            )
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv(autostart.PLAN_ENV, str(path))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        autostart.activate(model, tp=2)
+
+    message = str(excinfo.value)
+    assert "disagrees" in message
+    assert "mix.hc: pinned provider=vllm_ascend.text_gated_residual" in message
+    assert "recomputed provider=tileinfer.qwen4_hc_mix" in message
+    assert "policy=tileinfer_first" in message, "both policies must be reported"
+    assert '"parallel_axes": ["tp"]' in message or "'parallel_axes': ['tp']" in message, (
+        "the recomputed environment must be reported"
+    )
+    assert autostart.active_plan() is None
+    assert os.environ[autostart.PLAN_ENV] == str(path), "a rejected plan is not overwritten"
+    assert built.plan_id in message
+
+
+def test_pinned_plan_with_a_stale_optional_capability_fails_closed(
+    tmp_path, vendor_env, monkeypatch
+):
+    """``spec.mtp`` (optional) is compared like everything else: the env must reproduce it."""
+    _spy_apply(monkeypatch)
+    model = _checkpoint(tmp_path, QWEN4.arch)
+    built, path = _pinned_bringup_plan(tmp_path, model, opt_in=("spec.mtp",))
+    monkeypatch.setenv(autostart.PLAN_ENV, str(path))
+
+    # TILEINFER_OPT_IN is not exported: the file claims a decision this start does not make.
+    with pytest.raises(RuntimeError) as excinfo:
+        autostart.activate(model, tp=2)
+    assert "spec.mtp" in str(excinfo.value)
+
+    # Exporting the same opt-in makes the file the accepted, authoritative plan again.
+    autostart.reset()
+    monkeypatch.setenv(autostart.OPT_IN_ENV, "spec.mtp")
+    applied = autostart.activate(model, tp=2)
+    assert applied.plan_id == built.plan_id
+    assert applied.selection("spec.mtp") is not None
+
+
+def test_pinned_plan_for_other_parallel_axes_fails_closed(tmp_path, vendor_env, monkeypatch):
+    """A plan built for TP is not run single-carded: the axes are part of the comparison."""
+    _spy_apply(monkeypatch)
+    model = _checkpoint(tmp_path, QWEN4.arch)
+    _built, path = _pinned_bringup_plan(tmp_path, model, tp=2)
+    monkeypatch.setenv(autostart.PLAN_ENV, str(path))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        autostart.activate(model, tp=1)
+
+    message = str(excinfo.value)
+    assert "parallel: pinned=['tp'] recomputed=['single']" in message
+    assert autostart.active_plan() is None
+
+
+def test_without_a_pinned_plan_the_decision_is_still_written_and_exported(
+    tmp_path, vendor_env, monkeypatch
+):
+    """Default-off path: no file pinned -> decide, write, export exactly as before."""
+    _spy_apply(monkeypatch)
+    model = _checkpoint(tmp_path, QWEN4.arch)
+    assert autostart.PLAN_ENV not in os.environ
+
+    plan = autostart.activate(model, tp=2)
+
+    assert plan is not None
+    exported = os.environ[autostart.PLAN_ENV]
+    from tileinfer.contracts.plan import Plan
+
+    loaded = Plan.load(exported)
+    assert loaded.plan_id == plan.plan_id
+    assert loaded.identity() == plan.identity()
+    assert os.path.basename(exported).startswith(f"tileinfer-plan-{os.getpid()}-")

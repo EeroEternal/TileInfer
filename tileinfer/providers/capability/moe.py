@@ -161,7 +161,7 @@ def _check_unquantized(quant_config: Optional[object]) -> None:
         raise NotImplementedError(
             "fused_experts is called with a quantised config "
             f"({', '.join(active)}); this TileInfer port implements the unquantised SwiGLU expert "
-            "MLP only (docs/plan-vllm-native-backend.md §0 keeps the run bf16/fp16). A quantised "
+            "MLP only (docs/development-rules.md §0 keeps the run bf16/fp16). A quantised "
             "call must fail here rather than compute in the wrong precision."
         )
 

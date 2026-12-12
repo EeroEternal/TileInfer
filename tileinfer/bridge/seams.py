@@ -26,6 +26,7 @@ The six mechanisms and where each lives:
 
 from __future__ import annotations
 
+import logging
 import sys
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -33,6 +34,8 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from . import metrics
 from .results import InstallResult
 from ..observ import inference, phase
+
+logger = logging.getLogger("tileinfer.bridge")
 
 
 class SeamResult(InstallResult):
@@ -76,32 +79,47 @@ def _maybe_hook_npu_step() -> None:
     triggers a circular import (``experts_selector`` -> ``device_op`` -> ops);
     by the first scheduler step the module is already in ``sys.modules``, so the
     class can be wrapped without importing it eagerly.
+
+    The host-attribution probe (``TILEINFER_HOST_ATTR``) binds here too, and for the same
+    reason: ``execute_model`` is the worker's one per-step entry point, and the class only
+    exists once the worker has started.  ``install_runner`` is a no-op unless the probe is
+    armed, so the default path gains one function call per *first step*, not per step.
     """
     from .compat import NPU_RUNNER_MODULES
 
     for mod_name in NPU_RUNNER_MODULES:
         mod = sys.modules.get(mod_name)
         cls = getattr(mod, "NPUModelRunner", None) if mod is not None else None
-        if cls is None or getattr(cls, "_tileinfer_host_step_hooked", False):
+        if cls is None:
             continue
-        original = cls.execute_model
+        if not getattr(cls, "_tileinfer_host_step_hooked", False):
+            original = cls.execute_model
 
-        def timed_execute(
-            self: Any,
-            scheduler_output: Any,
-            *args: Any,
-            _original: Any = original,
-            **kwargs: Any,
-        ) -> Any:
-            kind, _tokens, _seqs = _step_shape(scheduler_output)
-            start = time.perf_counter()
+            def timed_execute(
+                self: Any,
+                scheduler_output: Any,
+                *args: Any,
+                _original: Any = original,
+                **kwargs: Any,
+            ) -> Any:
+                kind, _tokens, _seqs = _step_shape(scheduler_output)
+                start = time.perf_counter()
+                try:
+                    return _original(self, scheduler_output, *args, **kwargs)
+                finally:
+                    inference.record_duration(kind, time.perf_counter() - start)
+
+            cls.execute_model = timed_execute
+            cls._tileinfer_host_step_hooked = True
+
+            # Only on the first hook: this pass runs on every step, and an unarmed probe must
+            # cost nothing at all in a region that is already host-bound.
             try:
-                return _original(self, scheduler_output, *args, **kwargs)
-            finally:
-                inference.record_duration(kind, time.perf_counter() - start)
+                from . import host_attr
 
-        cls.execute_model = timed_execute
-        cls._tileinfer_host_step_hooked = True
+                host_attr.install_runner(cls)
+            except Exception:  # noqa: BLE001 - a diagnostic must never break a step
+                pass
 
 
 def _count_phase_step(scheduler_output: Any) -> None:
@@ -259,6 +277,16 @@ def install_graph_hook() -> SeamResult:
             GPUModelRunner.execute_model = execute_model
             GPUModelRunner._tileinfer_step_hooked = True
 
+        # The host-attribution probe binds to the same per-step entry point (no-op unless
+        # ``TILEINFER_HOST_ATTR`` armed it).  On vllm-ascend the NPU runner defines its own
+        # ``execute_model`` and shadows this one, so this is the non-NPU/cpu-stack coverage.
+        try:
+            from . import host_attr
+
+            host_attr.install_runner(GPUModelRunner)
+        except Exception:  # noqa: BLE001 - a diagnostic must never break a step
+            pass
+
         if not getattr(GPUModelRunner, "_tileinfer_capture_hooked", False):
             original_capture = GPUModelRunner.capture_model
 
@@ -345,6 +373,28 @@ def install_attention_selector(plan: Any) -> SeamResult:
     return SeamResult("attn_select", True, "platform hook wrapped (vendor path unchanged)")
 
 
+#: Once per process: the draft ``VllmConfig`` re-enters the gate for every speculative model
+#: load, and a repeated line would bury the one fact worth reading.
+_DRAFT_GATE_LOGGED = False
+
+
+def _log_draft_gate_pass(vllm_config: Any) -> None:
+    """Record that the config gate let the speculative draft through (once per process)."""
+    global _DRAFT_GATE_LOGGED
+    if _DRAFT_GATE_LOGGED:
+        return
+    _DRAFT_GATE_LOGGED = True
+    model_config = getattr(vllm_config, "model_config", None)
+    archs = list(getattr(model_config, "architectures", None) or [])
+    message = (
+        "TileInfer: config gate passed the speculative draft through "
+        f"(draft architectures={archs}); the plan describes the served checkpoint, not the draft"
+    )
+    logger.info(message)
+    # The same stderr contract as ``install.py``: this can run before vLLM installs handlers.
+    print(f"[tileinfer] {message}", file=sys.stderr, flush=True)
+
+
 def install_config_gate(plan: Any) -> SeamResult:
     """Abort startup if the live checkpoint is not the model the plan was built for.
 
@@ -366,6 +416,15 @@ def install_config_gate(plan: Any) -> SeamResult:
     original = NPUPlatform.check_and_update_config.__func__
 
     def check_and_update_config(cls: Any, vllm_config: Any) -> None:
+        # A speculative draft re-enters ``VllmConfig.__post_init__`` as
+        # ``replace(target, model_config=draft_model_config)``; its architecture differs from
+        # the served checkpoint by design, so the plan must not be checked against it.  Only
+        # the plan checks are skipped -- the vendor normalisation still runs for the draft.
+        from .autostart import is_speculative_draft_config, parallel_axes_from_vllm_config
+
+        if is_speculative_draft_config(vllm_config):
+            _log_draft_gate_pass(vllm_config)
+            return original(cls, vllm_config)
         model_config = getattr(vllm_config, "model_config", None)
         archs = list(getattr(model_config, "architectures", None) or [])
         if archs and plan.model.arch not in archs:
@@ -380,7 +439,6 @@ def install_config_gate(plan: Any) -> SeamResult:
         # VllmConfig (API server, EngineCore, workers), which is what makes an inherited
         # plan safe rather than merely present.
         from ..contracts.capabilities import parallel_supports
-        from .autostart import parallel_axes_from_vllm_config
 
         axes = parallel_axes_from_vllm_config(vllm_config)
         if not parallel_supports(plan.parallel, axes):

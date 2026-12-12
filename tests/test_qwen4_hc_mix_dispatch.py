@@ -105,8 +105,32 @@ def _tokens(t):
 # --------------------------------------------------------------------------- #
 # dispatch truth table
 # --------------------------------------------------------------------------- #
-def test_default_band_is_the_measured_one() -> None:
+def test_shipped_default_is_decode(monkeypatch) -> None:
+    # 2026-12-11: the operator meets the industry precision bar (teacher-forced PPL +0.086 %
+    # against a 1 % gate; task accuracy +1.00 pp at p=0.87) and the end-to-end gain is measured
+    # at c=1/c=8/c=16, so the seam ships ON for the decode band only.  Prefill (t > 16) stays
+    # on the vendor operator, which is what keeps the Triton compile set finite.
+    assert qwen4_hc.dispatch_decision(1) == "ours"
+    assert qwen4_hc.dispatch_decision(8) == "ours"
+    assert qwen4_hc.dispatch_decision(16) == "ours"
+    assert qwen4_hc.dispatch_decision(17) == "vendor"
+    assert qwen4_hc.dispatch_decision(3840) == "vendor"
+    assert qwen4_hc.state()["configured_mode"] == "decode"
+    # ... and `vendor` still works as an escape hatch, which is what the A/B arms rely on.
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "vendor")
+    qwen4_hc.configure_from_env()
+    assert qwen4_hc.dispatch_decision(1) == "vendor"
+    assert qwen4_hc.dispatch_decision(8) == "vendor"
+    monkeypatch.delenv("TILEINFER_QWEN4_HC_MIX_MODE")
+    qwen4_hc.configure_from_env()
+    assert qwen4_hc.dispatch_decision(1) == "vendor"
+
+
+def test_band_is_the_measured_one_under_the_opt_in(monkeypatch) -> None:
     # Derived from raw/P1_sweep_T.json, not chosen: T<=8 and T>=3840 are the measured wins.
+    # The band only decides anything when someone opts in with MODE=auto.
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "auto")
+    qwen4_hc.configure_from_env()
     assert qwen4_hc.DEFAULT_T_MAX == 16
     assert qwen4_hc.DEFAULT_T_MIN == 1024
     assert qwen4_hc.dispatch_decision(1) == "ours"
@@ -137,6 +161,7 @@ def test_mode_ours_ignores_the_band(monkeypatch) -> None:
 
 
 def test_band_edges_are_read_from_env(monkeypatch) -> None:
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "auto")
     monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_T_MAX", "0")
     monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_T_MIN", "3840")
     qwen4_hc.configure_from_env()
@@ -145,6 +170,8 @@ def test_band_edges_are_read_from_env(monkeypatch) -> None:
 
 
 def test_capture_without_a_passing_probe_falls_back(monkeypatch) -> None:
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "auto")
+    qwen4_hc.configure_from_env()
     assert qwen4_hc.state()["capture_safe"] is False
     assert qwen4_hc.dispatch_decision(1, capturing=True) == "vendor"
     assert qwen4_hc.dispatch_decision(1, capturing=False) == "ours"
@@ -183,7 +210,12 @@ def test_fail_closed_paths_call_the_vendor_once(monkeypatch, _vendor_spy, env, u
         assert original.calls == 1 and out is original.sentinel
         assert _vendor_spy.calls["n"] == 0
         return
-    assert _vendor_spy.calls["n"] == 1
+    # One vendor call is the answer itself.  Under the shipped `decode` default a *second*
+    # one can precede it: the capture probe runs once per process before the band is
+    # consulted (it is what proves graph safety), and its own call is the vendor's.  Tying the
+    # expectation to the counter keeps the property ("the value handed back is the vendor's")
+    # true under both defaults instead of freezing today's arithmetic.
+    assert _vendor_spy.calls["n"] == 1 + qwen4_hc.counters()["probe_calls"]
     assert torch.equal(out[1], _vendor_spy.mixed)
     if use_combine and gamma:
         assert torch.equal(out[2], _vendor_spy.inj)
@@ -205,8 +237,13 @@ def test_shape_mismatch_falls_back_instead_of_raising(_vendor_spy) -> None:
 def test_probe_is_skipped_on_the_fail_closed_paths(_vendor_spy) -> None:
     # The self check must not run when we already decided to use the vendor: one extra
     # vendor call at capture time would be a behaviour change on the fallback arm.
+    # "Out of band" is *not* such a path under the shipped default -- the band is consulted
+    # after the probe, because the probe is about the graph, not about the shape -- so this
+    # uses a shape mismatch, which is a genuine fail-closed reason.
     module = _FakeResidual()
-    _call(module, _tokens(128), _SpyOriginal())
+    import torch
+
+    _call(module, torch.zeros((2, 4096), dtype=torch.bfloat16), _SpyOriginal())
     assert qwen4_hc.counters()["probe_calls"] == 0
     assert qwen4_hc.state()["probed"] is False
 
@@ -301,15 +338,35 @@ def test_candidate_override_follows_vendor_coverage_not_the_policy_name() -> Non
     assert moe is not None and moe.provider == "tileinfer.nemotron_moe"
 
 
-def test_narrow_is_a_function_of_t() -> None:
-    # The arithmetic口径 follows the band: fp32 accumulators for decode, 5 narrowing points
-    # from the prefill edge.  It must never depend on an env var (a captured graph freezes it).
-    assert qwen4_hc.narrow_for(1) is False
-    assert qwen4_hc.narrow_for(16) is False   # both shipped edges
-    assert qwen4_hc.narrow_for(127) is False
-    assert qwen4_hc.narrow_for(128) is True   # L1: the fp32 arm is worse than the vendor here
-    assert qwen4_hc.narrow_for(1024) is True
-    assert qwen4_hc.narrow_for(3840) is True
+def test_narrow_is_true_for_every_t() -> None:
+    # The口径 is a correctness property, not a band: the vendor's five bf16 narrowing points for
+    # every token count.  ``t < 128`` used to be the fp32 arm, and that is precisely the
+    # configuration that failed the 2026-12-10 end-to-end campaign (3/4 prompts changed their
+    # greedy tokens).  See docs/notes/hc_mix_bitwise_fix_20261210.md.
+    for t in (1, 2, 8, 16, 127, 128, 1024, 3840):
+        assert qwen4_hc.narrow_for(t) is True
+
+
+def test_narrow_off_is_only_reachable_through_the_frozen_env(monkeypatch) -> None:
+    # The escape exists only to re-run the old arm as a *performance control*; it is read once,
+    # in configure_from_env, so a captured graph can never see two different paths.
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_NARROW", "0")
+    try:
+        assert qwen4_hc.configure_from_env()["narrow"] is False
+        assert qwen4_hc.narrow_for(1) is False
+    finally:
+        monkeypatch.delenv("TILEINFER_QWEN4_HC_MIX_NARROW", raising=False)
+        qwen4_hc.reset_for_tests()
+        qwen4_hc.configure_from_env()
+    assert qwen4_hc.narrow_for(1) is True
+
+    # Fail-closed: an unrecognised spelling must never mean "drop the narrowing points".
+    for typo in ("nope", "", "2"):
+        monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_NARROW", typo)
+        assert qwen4_hc.configure_from_env()["narrow"] is True
+        assert qwen4_hc.narrow_for(8) is True
+    monkeypatch.delenv("TILEINFER_QWEN4_HC_MIX_NARROW", raising=False)
+    qwen4_hc.configure_from_env()
 
 
 def test_runtime_gate_is_constructively_loose() -> None:
@@ -379,8 +436,10 @@ def test_kernel_exception_falls_back_to_the_vendor_op(monkeypatch, _vendor_spy) 
     from tileinfer.providers.capability import hc_mix as kernel
 
     qwen4_hc.reset_for_tests()
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "auto")  # the probe only runs on the opt-in path
+    qwen4_hc.configure_from_env()
     qwen4_hc._register_ops()
-    qwen4_hc._PROBED = True  # skip the probe: this test is about the kernel failing
+    qwen4_hc._JUDGED = True  # skip the probe: this test is about the kernel failing
 
     def boom(*args, **kwargs):
         raise RuntimeError("simulated device OOM")
@@ -420,24 +479,40 @@ def _arm_probe(monkeypatch, *, identical=True):
     """Vendor reference + a kernel that either matches it (pass) or is a dropped stream (fail)."""
     import torch
 
-    ref = {
-        "mixed": torch.full((2, 2048), 0.5, dtype=torch.bfloat16),
-        "inj": torch.full((2, 4), 0.25, dtype=torch.bfloat16),
-    }
+    ref = {"mixed": None, "inj": None}
+
+    def _ref(t):
+        # shaped by the call, like the real operators: a fixed (2, N) reference made the
+        # T=16 shape unmixable with the T=1 one and turned a pass into "inconclusive"
+        t = t or 2   # the empty-batch case still asks the vendor, which shapes (2, N)
+        if ref["mixed"] is None or ref["mixed"].shape[0] != t:
+            ref["mixed"] = torch.full((t, 2048), 0.5, dtype=torch.bfloat16)
+            ref["inj"] = torch.full((t, 4), 0.25, dtype=torch.bfloat16)
+        return ref["mixed"], ref["inj"]
+
     seen = {"capture": 0}
 
     def vendor(x, down, up, gamma, gate, eps):
-        return ref["mixed"], ref["inj"]
+        return _ref(int(x.shape[0]))
 
-    def kernel(x, down, up, gamma, eps, gate, narrow=False):
+    # ``fold`` (epilogue fold, "L1", default off) is always passed by ``_serve`` since the fold
+    # landed; a stub without it turns every call into a TypeError and retires the seam, which
+    # would make this test pass for the wrong reason.
+    def kernel(x, down, up, gamma, eps, gate, narrow=False, fold=None):
+        mixed, inj = _ref(int(x.shape[0]))
         if identical:
-            return ref["mixed"].clone(), ref["inj"].clone()
-        return ref["mixed"] * 0.0, ref["inj"].clone()
+            return mixed.clone(), inj.clone()
+        return mixed * 0.0, inj.clone()
 
     monkeypatch.setattr(qwen4_hc, "_vendor_mix_op", vendor)
     monkeypatch.setattr(qwen4_hc._kernel, "hc_mix", kernel)
-    monkeypatch.setattr(qwen4_hc, "_probe_capture",
-                        lambda *a, **k: seen.__setitem__("capture", seen["capture"] + 1))
+    def fake_capture(x, *a, **k):
+        # the real one returns a dict; a stub returning None would only prove the stub is wrong
+        seen["capture"] += 1
+        seen.setdefault("shapes", []).append(int(x.shape[0]))
+        return {"capture_ok": True, "replay_equals_eager": True}
+
+    monkeypatch.setattr(qwen4_hc, "_probe_capture", fake_capture)
     return seen
 
 
@@ -448,13 +523,15 @@ def test_all_zero_warmup_input_is_inconclusive_not_fatal(monkeypatch) -> None:
     import torch
 
     qwen4_hc.reset_for_tests()
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "auto")  # the probe only runs on the opt-in path
+    qwen4_hc.configure_from_env()
     qwen4_hc._register_ops()
     seen = _arm_probe(monkeypatch)
     x, down, up, gamma, gate = _probe_inputs()
     x = torch.zeros_like(x)
     qwen4_hc._self_check(x, down, up, gamma, gate, 1e-6)
     assert qwen4_hc.state()["mode"] != "vendor"        # NOT retired
-    assert qwen4_hc._PROBED is False                   # NOT decided: retry later
+    assert qwen4_hc._JUDGED is False                   # NOT decided: retry later
     assert qwen4_hc.counters()["probe_inconclusive"] == 1
     assert qwen4_hc.counters()["probe_failed"] == 0
     assert seen["capture"] == 0                        # no capture probe on garbage data
@@ -471,7 +548,7 @@ def test_denormal_scale_input_is_inconclusive(monkeypatch) -> None:
     x, down, up, gamma, gate = _probe_inputs(scale=1e-35)
     assert float(x.abs().max()) > 0.0                  # really not the all-zero branch
     qwen4_hc._self_check(x, down, up, gamma, gate, 1e-6)
-    assert qwen4_hc._PROBED is False
+    assert qwen4_hc._JUDGED is False
     assert qwen4_hc.counters()["probe_inconclusive"] == 1
     reason = qwen4_hc.state()["capture_probe"]["self_check_inconclusive"]["reason"]
     assert "S_max" in reason or "non-finite" in reason
@@ -485,12 +562,75 @@ def test_a_real_input_still_decides_after_inconclusive_ones(monkeypatch) -> None
     seen = _arm_probe(monkeypatch)
     x, down, up, gamma, gate = _probe_inputs()
     qwen4_hc._self_check(torch.zeros_like(x), down, up, gamma, gate, 1e-6)
-    assert qwen4_hc._PROBED is False
+    assert qwen4_hc._JUDGED is False
     qwen4_hc._self_check(x, down, up, gamma, gate, 1e-6)      # the first real input
-    assert qwen4_hc._PROBED is True
+    assert qwen4_hc._JUDGED is True
     assert qwen4_hc.state()["capture_probe"]["self_check"]["ok"] is True
     assert seen["capture"] == 1
     assert qwen4_hc._INCONCLUSIVE_STREAK == 0
+
+
+def test_self_check_runs_when_the_band_excludes_every_eager_call(monkeypatch) -> None:
+    """The decode-only band (T_MIN above every prefill) must still prove the kernel.
+
+    Measured failure this pins: with the band narrowed to T <= 16, a served process made 10 692
+    eager HC.mix calls and none had t <= 16 (decode shapes only occur inside the graph), so a
+    band-gated probe ran zero times (probe_calls=0, probe_status=capture_early) and the seam
+    silently became the vendor.
+    """
+    qwen4_hc.reset_for_tests()
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "auto")
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_T_MIN", "2048")
+    qwen4_hc.configure_from_env()
+    qwen4_hc._register_ops()
+    seen = _arm_probe(monkeypatch)
+    module = _FakeResidual()
+    # 1040 is the real measured prefill length and is *out of band* here.  The input is non-zero
+    # on purpose: an all-zero warmup input is legitimately inconclusive (see the dedicated test),
+    # and this test is about *reachability*, not about degenerate data.
+    assert qwen4_hc.dispatch_decision(1040, capturing=False) == "vendor"
+    import torch
+
+    _call(module, torch.full((1040, 8192), 0.5, dtype=torch.bfloat16), _SpyOriginal())
+    assert qwen4_hc.counters()["probe_calls"] >= 1
+    assert qwen4_hc._JUDGED is True
+    assert seen["capture"] >= 1
+    assert qwen4_hc.metrics()["probe_status"] == "ok"
+
+
+def test_self_check_proves_both_decode_endpoints(monkeypatch) -> None:
+    """T=1 is the vector kernel, T=16 the dot kernel: one shape is not a proof of the other."""
+    qwen4_hc.reset_for_tests()
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "auto")
+    qwen4_hc.configure_from_env()
+    qwen4_hc._register_ops()
+    seen = _arm_probe(monkeypatch)
+    x, down, up, gamma, gate = _probe_inputs(t=32)   # a real prefill is longer than both shapes
+    qwen4_hc._self_check(x, down, up, gamma, gate, 1e-6)
+    assert sorted(set(seen["shapes"])) == [1, 16]
+
+
+def test_a_replay_that_differs_from_eager_fails_closed(monkeypatch) -> None:
+    """The negative case: if graph replay is not the eager result, the arm must not be trusted.
+
+    Without this test the probe is a function that always returns True and the change is worse
+    than no change.
+    """
+    qwen4_hc.reset_for_tests()
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "auto")
+    qwen4_hc.configure_from_env()
+    qwen4_hc._register_ops()
+    _arm_probe(monkeypatch)
+    monkeypatch.setattr(
+        qwen4_hc, "_probe_capture",
+        lambda x, *a, **k: {"capture_ok": True, "replay_equals_eager": False,
+                            "replay_max_abs": 0.0078125, "t": int(x.shape[0])})
+    x, down, up, gamma, gate = _probe_inputs()
+    qwen4_hc._self_check(x, down, up, gamma, gate, 1e-6)
+    assert qwen4_hc._CAPTURE_SAFE is False          # never armed by a mismatching replay
+    assert qwen4_hc.state()["mode"] == "vendor"      # retired for this process
+    assert qwen4_hc.counters()["probe_failed"] == 1
+    assert qwen4_hc.dispatch_decision(1, capturing=True) == "vendor"
 
 
 def test_a_bad_result_on_a_real_input_still_retires(monkeypatch) -> None:
@@ -562,6 +702,8 @@ def test_a_broken_measurement_is_inconclusive_not_fatal(monkeypatch) -> None:
     # "The probe raised" != "the operator is wrong".  A measurement bug (the quantile overflow
     # above, a missing aux op, an OOM inside the probe) must not retire the replacement.
     qwen4_hc.reset_for_tests()
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "auto")  # the probe only runs on the opt-in path
+    qwen4_hc.configure_from_env()
     qwen4_hc._register_ops()
 
     def boom(*args, **kwargs):
@@ -571,7 +713,7 @@ def test_a_broken_measurement_is_inconclusive_not_fatal(monkeypatch) -> None:
     x, down, up, gamma, gate = _probe_inputs()
     qwen4_hc._self_check(x, down, up, gamma, gate, 1e-6)
     assert qwen4_hc.state()["mode"] != "vendor"        # NOT retired
-    assert qwen4_hc._PROBED is False                   # NOT decided
+    assert qwen4_hc._JUDGED is False                   # NOT decided
     assert qwen4_hc.counters()["probe_error"] == 1
     assert qwen4_hc.counters()["probe_failed"] == 0
     payload = qwen4_hc.state()["capture_probe"]["self_check_inconclusive"]
@@ -625,3 +767,78 @@ def test_vendor_first_never_selects_a_candidate() -> None:
     assert plan2.servable is False
     gap = [g for g in report2.gaps if g.capability == "mix.hc"]
     assert gap and "the vendor covers this capability" in gap[0].reason
+
+
+# --------------------------------------------------------------------------- MODE=decode
+# The measured-best shape is "prefill goes back to the vendor, decode stays ours".  Until
+# 2026-12-11 the only way to say it was ``T_MIN=1000000000`` -- a magic number that produced a
+# false green (arm H1d: five metrics all zero, because a band of ``t <= 16 or t >= 1e9`` never
+# let the capture probe run on a real prefill call).  ``MODE=decode`` names the intent.
+
+def test_decode_mode_means_no_upper_band(monkeypatch):
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "decode")
+    cfg = qwen4_hc.configure_from_env()
+    assert cfg["mode"] == "auto", "decode is auto plus 'no upper band', not a fourth branch"
+    assert cfg["t_max"] == 16
+    assert cfg["t_min"] is None, "t_min must be null, not a large sentinel"
+
+
+def test_decode_mode_routes_decode_to_ours_and_prefill_to_vendor(monkeypatch):
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "decode")
+    qwen4_hc.configure_from_env()
+    # decode shapes: ours
+    assert qwen4_hc.dispatch_reason(1) == "ours"
+    assert qwen4_hc.dispatch_reason(16) == "ours"
+    # prefill shapes: the kernel sees T = max_num_batched_tokens (8192), not the prompt length,
+    # so the two values that look like "prompt sizes" are the ones that must stay out
+    assert qwen4_hc.dispatch_reason(8192) == "band"
+    assert qwen4_hc.dispatch_reason(1024) == "band"
+
+
+def test_decode_mode_ignores_an_explicit_t_min(monkeypatch, caplog):
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "decode")
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_T_MIN", "1024")
+    with caplog.at_level("WARNING"):
+        cfg = qwen4_hc.configure_from_env()
+    assert cfg["t_min"] is None, "decode must not silently keep a band"
+    assert any("MODE=decode" in r.message for r in caplog.records), \
+        "silently ignoring a user's T_MIN is the failure mode this warning exists for"
+
+
+def test_vendor_mode_is_unchanged_by_the_new_spelling(monkeypatch):
+    """The escape hatch is unchanged: `vendor` means the band is never consulted."""
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "vendor")
+    cfg = qwen4_hc.configure_from_env()
+    assert cfg["mode"] == "vendor" and cfg["t_min"] == 1024
+    assert qwen4_hc.dispatch_reason(1) == "retired"
+
+
+def test_default_config_is_decode_with_no_upper_band(monkeypatch):
+    """No env at all: `decode` semantics -- decode band in, prefill out, no upper band."""
+    cfg = qwen4_hc.configure_from_env()
+    assert cfg["mode"] == "auto" and qwen4_hc.state()["configured_mode"] == "decode"
+    assert cfg["t_max"] == 16 and cfg["t_min"] is None
+    assert qwen4_hc.dispatch_reason(16) == "ours"
+    assert qwen4_hc.dispatch_reason(17) == "band"
+
+
+def test_decode_mode_is_reported_as_decode_not_auto(monkeypatch):
+    """The report must name what the operator wrote, not what it was translated into.
+
+    ``decode`` freezes as the effective mode ``auto`` with ``t_min=None``.  If the report only
+    carried the effective mode, a ``decode`` process and a banded ``auto`` process would print
+    the same ``configured_mode``, and the only remaining tell would be ``t_min`` -- the exact
+    class of "two arms look identical in the report" that made arm H1d unreadable.
+    """
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "decode")
+    qwen4_hc.configure_from_env()
+    st = qwen4_hc.state()
+    assert st["mode"] == "auto", "effective mode"
+    assert st["configured_mode"] == "decode", "raw spelling"
+    assert st["env_mode"] == "decode"
+
+
+def test_vendor_spelling_is_reported_verbatim(monkeypatch):
+    monkeypatch.setenv("TILEINFER_QWEN4_HC_MIX_MODE", "ours")
+    qwen4_hc.configure_from_env()
+    assert qwen4_hc.state()["configured_mode"] == "ours"

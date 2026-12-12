@@ -77,6 +77,7 @@ Layering: L4 (``providers/``) -- torch + triton only, never vllm/vllm-ascend.  T
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
@@ -123,6 +124,13 @@ _MODES = ("vendor", "auto", "ours")
 
 _COUNTERS: Dict[str, int] = {
     "ours_calls": 0,
+    #: Kernel-language observability (protocol P9).  ``tl_calls`` moves when the TileLang
+    #: carrier is **selected**; ``tl_fired`` moves at the launch site after
+    #: ``carrier.launch`` returned.  The gap is the point: the default flip is only real if
+    #: ``tl_fired`` moves on the target load, and a dump must be able to tell it from
+    #: ``tl_calls`` (selected but unsupported) without a second instrument.
+    "tl_calls": 0,
+    "tl_fired": 0,
     #: Every call whose bytes were produced by the vendor instead of ours.  The ``fallback_*``
     #: counters are the *reasons*; this is the total, so
     #: ``delegated_calls == fallback_shape + fallback_band + fallback_disabled
@@ -296,6 +304,91 @@ def plan(permuted_tokens: torch.Tensor, sorted_indices: torch.Tensor,
 # --------------------------------------------------------------------------- #
 # launch / vendor
 # --------------------------------------------------------------------------- #
+#: TileLang carrier switch.  **The flat-grid carrier is the default at the one token count it
+#: was measured to win** (policy flip 2026-12-11, restated by the effectiveness review in
+#: ``docs/topics/step_ledger.md`` §6 (original ``docs/notes/tl_default_on_20261211.md`` §生效性复审, 已归档):
+#:
+#: =================  ===============================================================
+#: unset (default)    ``moe_finalize_tl_grid`` at ``T == 2`` only (0.9705x Triton, bitwise;
+#:                    ``.work/ccg/width_flat.json``).  **T == 2 is c=2 decode**: in the
+#:                    51-rung capture ladder ``[1,2,4,8,16,24,...,512]`` that single rung is
+#:                    the shape c=2 lands on, so the flip covers ~1 % of decode calls and 0 %
+#:                    at c=1/8/16.  ``T = 4/8/16`` are 1.0185/1.0301/1.0879x and stay on the
+#:                    Triton kernel below (in-progress: see the residual table in the note).
+#: ``=1``             force TileLang for the whole band the carrier can frame (A/B only).
+#: ``=0``             rollback: the pre-change Triton path, byte-identical to what shipped.
+#: =================  ===============================================================
+#:
+#: Effect must be proven, not inferred: ``tl_fired`` at c=2 > 0 and at c=1/8/16 == 0 is the
+#: expected dump signature until the T=4/8/16 port lands (``delete_when`` in the registry).
+_TL_ENV = "TILEINFER_QWEN4_MOE_FINALIZE_TL"
+#: Which carrier a TileLang arm uses: ``grid`` (default, the faster one) or ``legacy``
+#: (``moe_finalize_tl``, the pre-flip carrier, 2.5-4.2x Triton -- kept as the rewrite reference).
+_TL_CARRIER_ENV = "TILEINFER_QWEN4_MOE_FINALIZE_TL_CARRIER"
+_TL_TRUE = {"1", "true", "yes", "on"}
+_TL_FALSE = {"0", "false", "no", "off"}
+
+#: The measured winning token counts, and only those.  ``.work/ccg/width_flat.json`` (11 rounds x
+#: 100 replays, Triton arm pinned): ``over_triton`` = 0.9705 at T=2, 1.0185 at T=4, 1.0301 at T=8,
+#: 1.0879 at T=16.  T=1 is 1.044 (``.work/port_tl/grid_parallel.json``).  So the default is the
+#: one shape that is faster; the rest are a *known-unfinished* TileLang port, not a fallback.
+TL_WIN_TOKENS = (2,)
+
+#: One entry per carrier module: the module, or ``False`` once it was found unavailable.
+_TL: Dict[str, Any] = {"grid": None, "legacy": None}
+_TL_MODE: Optional[str] = None
+
+
+def tl_mode() -> str:
+    """``"off"`` / ``"force"`` / ``"default"``.  Read once per process, never on the hot path."""
+    global _TL_MODE
+    if _TL_MODE is None:
+        raw = os.environ.get(_TL_ENV, "").strip().lower()
+        _TL_MODE = "off" if raw in _TL_FALSE else ("force" if raw in _TL_TRUE else "default")
+    return _TL_MODE
+
+
+def tilelang_wins(p: Optional[Dict[str, Any]]) -> bool:
+    """The default policy's predicate: the measured winning token counts, nothing else."""
+    if not p:
+        return False
+    try:
+        return int(p["T"]) in TL_WIN_TOKENS
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _carrier(name: str) -> Optional[Any]:
+    """Import + cache one carrier module.  ``None`` when it is unavailable, never raises."""
+    if _TL.get(name) is None:
+        try:
+            if name == "legacy":
+                from . import moe_finalize_tl as mod
+            else:
+                from . import moe_finalize_tl_grid as mod
+            _TL[name] = mod if mod.available() else False
+        except Exception as exc:  # pragma: no cover - import-time only
+            _log.warning("moe_finalize TL carrier %r unavailable (%s); staying on Triton", name,
+                         exc)
+            _TL[name] = False
+    return _TL[name] or None
+
+
+def _tilelang_carrier(plan: Optional[Dict[str, Any]] = None) -> Optional[Any]:
+    """The carrier that serves this plan, or ``None`` for the Triton kernel.
+
+    Called with no argument it answers "is a TileLang arm forced?" -- ``None`` whenever the
+    default policy is not in play, which is what the gate tests pin.
+    """
+    mode = tl_mode()
+    if mode == "off":
+        return None
+    if mode == "default" and not tilelang_wins(plan):
+        return None
+    forced = os.environ.get(_TL_CARRIER_ENV, "").strip().lower()
+    return _carrier("legacy" if forced == "legacy" else "grid")
+
+
 def launch(permuted_tokens: torch.Tensor, sorted_indices: torch.Tensor,
            probs: torch.Tensor) -> torch.Tensor:
     """Run the band kernel.  Caller has already checked :func:`plan`.
@@ -305,6 +398,17 @@ def launch(permuted_tokens: torch.Tensor, sorted_indices: torch.Tensor,
     capture/replay self-test is what proves that this is replayable before the feature is armed.
     """
     p = plan(permuted_tokens, sorted_indices, probs)
+    tl_impl = _tilelang_carrier(p)
+    if tl_impl is not None:
+        # P9: selected here (one line before the carrier's own support gate) so the dump can
+        # distinguish "selected but unsupported" from "never selected".
+        _COUNTERS["tl_calls"] += 1
+        if tl_impl.supported(permuted_tokens, sorted_indices, probs):
+            out = tl_impl.launch(permuted_tokens, sorted_indices, probs)
+            # P9: the launch site, after the call returned -- never at the decision site.
+            _COUNTERS["tl_fired"] += 1
+            return out
+
     if p is None:  # pragma: no cover - callers check first
         raise ValueError("launch() called outside the band")
     out = torch.empty((p["T"], p["N"]), dtype=torch.bfloat16, device=permuted_tokens.device)
@@ -640,14 +744,19 @@ def metrics() -> Dict[str, Any]:
         "retired_reason": _RETIRED_REASON,
         "band": {"band_t": BAND_T, "max_t": MAX_T, "max_k": MAX_K,
                  "min_w": MIN_W, "target_programs": TARGET_PROGRAMS, "max_nb": MAX_NB},
+        # The kernel-language decision, next to the capability decision: `=0` is the rollback.
+        # ``tl_calls`` / ``tl_fired`` sit next to ``mode`` so a dump can answer "did the
+        # T==2 flip actually fire?" (P9); the same numbers are repeated top level below.
+        "tl": {"switch": _TL_ENV, "mode": tl_mode(), "win_tokens": list(TL_WIN_TOKENS),
+               "tl_calls": _COUNTERS["tl_calls"], "tl_fired": _COUNTERS["tl_fired"]},
         "probe": _PROBE_INFO,
         **{k: v for k, v in _COUNTERS.items()},
     }
 
 
 def reset_for_tests() -> None:
-    global _MODE, _ENABLED, _PROBED, _CAPTURE_SAFE, _PROBE_ACTIVE, _RETIRED_REASON
-    global _PROBE_INFO, _WARNED, _VENDOR_FN
+    global _MODE, _ENABLED, _PROBED, _CAPTURE_SAFE, _PROBE_ACTIVE, _RETIRED_REASON, _TL
+    global _PROBE_INFO, _WARNED, _VENDOR_FN, _TL_MODE
     _MODE = "vendor"
     _ENABLED = False
     _PROBED = False
@@ -657,14 +766,17 @@ def reset_for_tests() -> None:
     _PROBE_INFO = {}
     _WARNED = False
     _VENDOR_FN = None
+    _TL = {"grid": None, "legacy": None}
+    _TL_MODE = None
     for key in list(_COUNTERS):
         _COUNTERS[key] = 0
 
 
 __all__ = [
     "E", "K", "H", "BAND_T", "MAX_T", "MAX_K", "MIN_W", "TARGET_PROGRAMS", "MAX_NB",
-    "available", "configure", "mode", "set_vendor", "in_band", "band_for", "plan",
-    "launch", "vendor_finalize", "probe", "serve", "retire", "forget_static_fallback",
+    "TL_WIN_TOKENS", "available", "configure", "mode", "set_vendor", "in_band", "band_for",
+    "plan", "tl_mode", "tilelang_wins", "launch", "vendor_finalize", "probe", "serve", "retire",
+    "forget_static_fallback",
     "_CANCEL_TERMS",
     "metrics", "reset_for_tests",
 ]

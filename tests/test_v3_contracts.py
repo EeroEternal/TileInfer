@@ -37,11 +37,18 @@ def _vendor_env() -> Environment:
     )
 
 
-def test_fourteen_capabilities_and_their_order_is_stable() -> None:
-    # 13 -> 14 in P7: ``hc.combine`` is Qwen4's final-injection write-back.  Appending is the
+def test_the_capability_set_and_its_order_is_stable() -> None:
+    # 13 -> 14 in P7: ``hc.combine`` is Qwen4's final-injection write-back; 14 -> 15 in R57:
+    # ``step.prep.qsa`` is Qwen4's per-step integer chain; 15 -> 16 in the MTP plan round:
+    # ``spec.mtp`` is Qwen4's speculative decoding, the first *optional* capability (it lives
+    # in ``optional_capabilities``, so a plan without it stays servable).  Appending is the
     # rule - the order is the plan file's stable order, so an insertion would renumber every
-    # capability after it.
-    assert len(CAPABILITIES) == 14
+    # capability after it.  16 -> 17 appends ``region.qwen4_layer``, the *region anchor* of
+    # ``contracts/capabilities.REGION_CAPABILITIES`` (also optional and opt-in only, for the
+    # same reason as ``spec.mtp``): a region is not an operator capability, so expressing it in
+    # this vocabulary is what keeps "select the region" on the existing selection mechanism
+    # instead of adding a second one.
+    assert len(CAPABILITIES) == 17
     assert CAPABILITIES[0] is Capability.ATTENTION_FULL
     assert CAPABILITIES[1] is Capability.ATTENTION_SLIDING
     assert [c.value for c in CAPABILITIES] == [
@@ -59,6 +66,9 @@ def test_fourteen_capabilities_and_their_order_is_stable() -> None:
         "moe.init",
         "moe.finalize",
         "hc.combine",
+        "step.prep.qsa",
+        "spec.mtp",
+        "region.qwen4_layer",
     ]
 
 

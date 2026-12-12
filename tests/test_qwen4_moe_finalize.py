@@ -499,7 +499,9 @@ def test_metrics_snapshot_carries_the_finalize_block() -> None:
         "ours_calls", "delegated_calls", "fallback_shape", "fallback_band",
         "fallback_static", "fallback_disabled", "fallback_capture", "kernel_errors",
         "probe_calls", "retired", "mode", "enabled", "probed", "capture_safe",
-        "retired_reason", "band", "probe"}
+        "retired_reason", "band", "probe", "tl_calls", "tl_fired"}
+    assert snap["moe_finalize"]["tl"]["tl_calls"] == 0
+    assert snap["moe_finalize"]["tl"]["tl_fired"] == 0
 
 
 def test_bridge_metrics_include_the_install_report(monkeypatch) -> None:

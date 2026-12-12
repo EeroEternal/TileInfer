@@ -31,7 +31,7 @@ TileInfer 的目标是补齐 **vllm-ascend 的模型支持**：让 vllm-ascend �
 
 ## 当前状态
 
-当前仓库采用 v3 架构，验证栈为 **vLLM 0.23.0 + vllm-ascend 0.23 + CANN 9.3**，主要面向 Ascend 950。以下是当前交付口径的摘要；精确环境和验证证据以 [状态文档](docs/status.md) 为准。
+当前仓库采用 v3 架构，验证栈为 **vLLM 0.23.0 + vllm-ascend 0.23 + CANN 9.3**，主要面向 Ascend 950。以下是当前交付口径的摘要；精确环境和验证证据以 [决策日志](docs/decision-log.md) 与 [优化登记表](docs/optimization-registry.md) 为准。
 
 | 模型 | 角色与适配方式 | 当前结论 |
 |---|---|---|
@@ -70,9 +70,9 @@ TileInfer 只注册 `vllm.general_plugins`，不注册 `vllm.platform_plugins`�
 | `tileinfer/providers/` | Provider 声明与不依赖引擎的实现 |
 | `tileinfer/bridge/` | 唯一允许接入 vLLM/vllm-ascend 的适配层 |
 | `tileinfer/cli/` | 计划构建、校验和诊断命令 |
-| `docs/` | 架构、状态、验收、集成与模型运行手册 |
+| `docs/` | 开发规范、优化登记表、决策日志、归档索引、扩展指南与验收标准 |
 
-仓库还包含早期 kernel、独立 SDK 和研究代码。它们不属于上述 v3 生产调用链，与生产包的分离及兼容方案见[最终优化方案](docs/final-optimization-plan.md)；历史 v1/v2 实现位于 `legacy/`，不参与主包构建和测试。
+仓库还包含早期 kernel、独立 SDK 和研究代码。它们不属于上述 v3 生产调用链，历史 v1/v2 实现位于 `legacy/`，不参与主包构建和测试。
 
 ## 安装
 
@@ -102,14 +102,14 @@ vllm.general_plugins → tileinfer.bridge.install:install
 python -m pip install ./research   # 可选：tileinfer-research
 ```
 
-两个发行版共享 `tileinfer` 包名但文件互不重叠，卸载研究包不会影响生产文件；边界见
-[项目结构](docs/project-structure.md)。
+两个发行版共享 `tileinfer` 包名但文件互不重叠，卸载研究包不会影响生产文件；分层与 import 边界见
+[开发规范](docs/development-rules.md) §1。
 
 模型运行前请核对对应运行手册中的 Python、transformers、CANN、权重和硬件要求，不要假设不同版本的组合已经验证。
 
 ## 快速开始
 
-下面是 MuseGlimmer-30B 的启动示例。完整环境准备、权重校验、TP=2 和验收命令见 [MuseGlimmer 运行手册](docs/quickstart-muse-950.md)。
+下面是 MuseGlimmer-30B 的启动示例。完整环境准备、权重校验、TP=2 和验收命令见 [归档索引](docs/archive-index.md)（`quickstart-muse-950.md`）。
 
 ```bash
 export TILEINFER_MANIFEST=muse_glimmer
@@ -156,13 +156,13 @@ tileinfer doctor
 
 ## 文档
 
-- [项目架构](docs/architecture.md)：分层、依赖方向和平台边界
-- [当前状态](docs/status.md)：模型状态、已知限制和验证证据
-- [接入说明](docs/integration.md)：与 vLLM/vllm-ascend 的集成方式
+- [开发规范](docs/development-rules.md)：分层与 import 边界、允许的实现手段、提交与证据规则
+- [优化登记表](docs/optimization-registry.md)：唯一判死依据；已采纳项与开放项
+- [决策日志](docs/decision-log.md)：每一条判决一行（数字、证伪条件、全文位置）
 - [验收标准](docs/acceptance.md)：C1–C4 和性能比较口径
 - [扩展指南](docs/extending.md)：新增模型、Provider 和适配点
-- [验证矩阵](docs/verification-matrix.md)：模型交付所需验证组合
-- [最终优化方案](docs/final-optimization-plan.md)：结构清理、启动修正和实施顺序
+- [性能设计契约](docs/perf_design_contract.md)：提性能改动前必须过的下界臂
+- [归档索引](docs/archive-index.md)：已退役的 153 篇文档怎么按 sha 取回
 
 ## 许可证
 

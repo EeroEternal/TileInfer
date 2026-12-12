@@ -11,7 +11,7 @@ DeepSeek-V4.1-Flash (``tileinfer.models.dsv41``) is research, not production: it
 this package: the production tree never scans ``research/``; a dev test session mounts it
 explicitly in the repo ``conftest.py``.
 
-Hard rule (mirrors ``docs/plan-vllm-native-backend.md`` §2): nothing under ``tileinfer/models``
+Hard rule (mirrors ``docs/development-rules.md`` §1): nothing under ``tileinfer/models``
 imports ``vllm``, ``torch_npu`` or ``vllm_ascend``.  The v3 engine adapter lives in
 ``tileinfer/bridge/models/<arch>.py`` and imports *this* package, never the other way round.
 The v2 adapter is archived at ``legacy/v2/tileinfer/vllm/models/<arch>.py``.
