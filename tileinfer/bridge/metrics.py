@@ -297,6 +297,48 @@ def record_cann_sig(provider) -> None:
     _CANN_SIG_PROVIDER = provider
 
 
+def record_attention_backend(backend: str) -> None:
+    COUNTERS.attention_backend = backend
+
+
+def record_capture(keys: Dict[str, int], mode: str) -> None:
+    COUNTERS.capture_keys = dict(keys)
+    COUNTERS.cudagraph_mode = mode
+
+
+def record_capture_done(graphs: int) -> None:
+    COUNTERS.capture_calls += 1
+    if graphs > 0:
+        COUNTERS.captured_graphs = graphs
+    COUNTERS.capture_done = True
+    dump()
+
+
+def record_dispatch(uniform_decode: bool, mode: str, graph_allowed: bool) -> None:
+    """Count one dispatcher decision after capture.
+
+    A non-``NONE`` mode is an observable graph replay: count it even when the vendor did
+    not set ``uniform_decode``.  Ascend's runner can report a graph replay while its
+    ``uniform_decode`` flag is false; requiring the flag made the old counter stay at zero
+    on exactly the path we need to prove.  A *fallback* is still the stricter event:
+    ``NONE`` + uniform decode + graph mode allowed.
+    """
+    # Only steady state counts: before capture completes, `NONE` is expected and must not be
+    # reported as a fallback.
+    if not COUNTERS.capture_done:
+        return
+    if mode == "NONE":
+        if not graph_allowed:
+            return
+        COUNTERS.none_after_capture += 1
+        if uniform_decode:
+            COUNTERS.decode_calls += 1
+            COUNTERS.decode_fallbacks += 1
+        return
+    COUNTERS.decode_calls += 1
+    COUNTERS.decode_graph_hits += 1
+    maybe_dump()
+
 def record_step_prep(provider) -> None:
     """Publish the ``step.prep.qsa`` view (counters + TileLang decision/launch counts).
 

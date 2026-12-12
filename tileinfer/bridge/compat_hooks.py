@@ -552,7 +552,6 @@ HOOKS: Dict[str, CompatHook] = {
     ),
     "qwen4_gbsa_compress_store": CompatHook(
         name="qwen4_gbsa_compress_store",
-        capability="vllm_ascend.attention",
         kind="monkeypatch",
         target="vllm_ascend.models.qwen4_exp.qsa:AscendQSAIndexer._update_and_compress",
         installer="tileinfer.bridge.qwen4_gbsa:install_compress_store",
@@ -567,7 +566,6 @@ HOOKS: Dict[str, CompatHook] = {
     ),
     "qwen4_gbsa_union": CompatHook(
         name="qwen4_gbsa_union",
-        capability="vllm_ascend.attention",
         kind="monkeypatch",
         target="vllm_ascend.models.qwen4_exp.lightning_indexer:pack_qsa_group_indices_npu",
         installer="tileinfer.bridge.qwen4_gbsa_union:install",
@@ -583,7 +581,6 @@ HOOKS: Dict[str, CompatHook] = {
     ),
     "qwen4_sampler_topk": CompatHook(
         name="qwen4_sampler_topk",
-        capability="vllm_ascend.sample",
         kind="monkeypatch",
         target=(
             "vllm_ascend.worker.v2.sample.apply_top_k_top_p:"
