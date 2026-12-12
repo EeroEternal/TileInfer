@@ -176,6 +176,26 @@ def feature_states() -> List[Dict[str, Any]]:
         ),
         state=store,
     )
+    cs = _block("tileinfer.bridge.qwen4_gbsa", "compress_store_metrics")
+    cs_installed = bool(cs.get("installed"))
+    add(
+        "gbsa_compress_store",
+        "TILEINFER_QWEN4_GBSA_COMPRESS_STORE",
+        requested=_truthy("TILEINFER_QWEN4_GBSA_COMPRESS_STORE"),
+        installed=cs_installed,
+        reason=str(cs.get("reason") or ("ok" if cs_installed else "not installed")),
+        state=cs,
+    )
+    union = _block("tileinfer.bridge.qwen4_gbsa_union")
+    union_installed = bool(union.get("installed"))
+    add(
+        "gbsa_union",
+        "TILEINFER_QWEN4_GBSA_UNION_FUSE",
+        requested=_truthy("TILEINFER_QWEN4_GBSA_UNION_FUSE"),
+        installed=union_installed,
+        reason=str(union.get("reason") or ("ok" if union_installed else "not installed")),
+        state=union,
+    )
 
     md = _block("tileinfer.bridge.qwen4_moe_down")
     md_installed = bool(md.get("installed"))

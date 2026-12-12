@@ -463,14 +463,18 @@ def runtime_gate(ref: torch.Tensor, got: torch.Tensor,
     magnitude wider than the L1 gate (``p99.9 <= 1``, ``max <= 2``) and still two orders tighter
     than a dropped term.  Every failure is counted and logged, never silent.
     """
-    a = ref.detach().to(torch.float64)
-    b = got.detach().to(torch.float64)
+    # Ascend has no fp64: ``double`` is silently narrowed, and ``F.cosine_similarity`` on the
+    # narrowed tensors can mis-normalise on degenerate inputs (observed cosine > 1 on vLLM's
+    # profiling dummy data, which falsely retired a correct kernel).  Use fp32 and compute the
+    # cosine explicitly.
+    a = ref.detach().to(torch.float32)
+    b = got.detach().to(torch.float32)
     if a.shape != b.shape:
         return False, {"reason": "shape mismatch", "cosine": 0.0, "max_ulp_S": float("inf")}
     finite_ok = bool(torch.equal(torch.isfinite(a), torch.isfinite(b)))
     diffs = (a - b).abs()
     diffs = torch.where(torch.isfinite(diffs), diffs, torch.full_like(diffs, float("inf")))
-    scale = scale.detach().to(torch.float64)
+    scale = scale.detach().to(torch.float32)
     if scale.ndim == a.ndim - 1:
         # S is a scalar per output row ([T]) while the error is [T, H]: broadcasting [T] the
         # naive way divides row 0 by S[0] and *every* column by it only when T == 1.  That
@@ -487,13 +491,16 @@ def runtime_gate(ref: torch.Tensor, got: torch.Tensor,
         }
     ulp = _ulp_from_scale(scale)
     ulp_err = diffs / ulp
-    cos = torch.nn.functional.cosine_similarity(
-        torch.nan_to_num(a).flatten().view(1, -1),
-        torch.nan_to_num(b).flatten().view(1, -1),
-    )
+    af = torch.nan_to_num(a).flatten()
+    bf = torch.nan_to_num(b).flatten()
+    na = float(af.norm())
+    nb = float(bf.norm())
+    # A zero norm is degenerate (dummy/warmup data): report nan so ``_inconclusive_reason``
+    # treats it as inconclusive instead of retiring a correct kernel.
+    cos = float((af * bf).sum() / (na * nb)) if na > 0.0 and nb > 0.0 else float("nan")
     p999, subsampled = _p999(ulp_err)
     info = {
-        "cosine": float(cos),
+        "cosine": cos,
         "max_ulp_S": float(ulp_err.max()),
         "p999_ulp_S": p999,
         "p999_subsampled": subsampled,

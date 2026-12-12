@@ -25,6 +25,8 @@ import sys  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 RAW = Path(__file__).resolve().parents[1] / ".work/qwen4/design/raw"
+if not (RAW / "P2_B1_g2_bitwise.py").exists():
+    pytest.skip("external G2 raw harness not present", allow_module_level=True)
 sys.path.insert(0, str(RAW))
 
 import P2_B1_g2_bitwise as H  # noqa: E402
