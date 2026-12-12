@@ -22,12 +22,28 @@ from typing import Any, Dict, Tuple
 
 import torch
 
-from ..providers.capability import gbsa_qsa
+from ..providers.capability import gbsa_compress_store, gbsa_qsa
 
 _VENDOR_MODULE = "vllm_ascend.ops.triton.qwen4_exp.qsa"
 _MODEL_MODULE = "vllm_ascend.models.qwen4_exp.qsa"
 
-_ENABLED = False                     # TILEINFER_QWEN4_GBSA_COMPRESS=1, frozen at install()
+_ENABLED = False                     # default on; TILEINFER_QWEN4_GBSA_COMPRESS=0 disables
+_RUNTIME_COMPRESS_FILE = "TILEINFER_QWEN4_GBSA_COMPRESS_FILE"
+_RUNTIME_STORE_FILE = "TILEINFER_QWEN4_GBSA_STORE_FILE"
+
+
+def _runtime_flag(env_name: str):
+    """Optional per-call A/B switch: file containing 0/1; unset -> None."""
+    path = os.environ.get(env_name, "").strip()
+    if not path:
+        return None
+    try:
+        with open(path) as fh:
+            return fh.read().strip().lower() in {"1", "true", "yes", "on"}
+    except OSError:
+        return None
+
+
 _MODE = "vendor"                     # "g2" once installed
 _ORIG: Any = None
 _INSTALLED = False
@@ -40,7 +56,8 @@ _MROPE_W = 0
 
 _COUNTERS: Dict[str, int] = {
     "ours_calls": 0, "vendor_calls": 0, "fallback_non_fused": 0,
-    "fallback_disabled": 0, "fallback_pcp": 0, "kernel_errors": 0,
+    "fallback_disabled": 0, "fallback_pcp": 0, "fallback_runtime": 0,
+    "kernel_errors": 0,
 }
 
 _OP = None
@@ -55,7 +72,7 @@ _STORE_REASON = "not attempted"
 def configure_from_env() -> Dict[str, Any]:
     """Read the switch **once**; nothing on the trace surface touches ``os.environ``."""
     global _ENABLED
-    _ENABLED = os.environ.get("TILEINFER_QWEN4_GBSA_COMPRESS", "").strip().lower() in (
+    _ENABLED = os.environ.get("TILEINFER_QWEN4_GBSA_COMPRESS", "1").strip().lower() in (
         "1", "true", "yes", "on")
     return {"enabled": _ENABLED}
 
@@ -145,8 +162,12 @@ def _make_wrapper(orig):
                         logical_positions, compressed_slots, compress_ratio, rope_cache,
                         norm_weight=norm_weight, rotary_cache=rotary_cache,
                         compressed_cache=compressed_cache, norm_eps=norm_eps)
-        if _MODE != "g2" or _PCP_ACTIVE:
-            _COUNTERS["fallback_pcp" if _PCP_ACTIVE else "fallback_disabled"] += 1
+        runtime = _runtime_flag(_RUNTIME_COMPRESS_FILE)
+        if _MODE != "g2" or _PCP_ACTIVE or runtime is False:
+            if runtime is False:
+                _COUNTERS["fallback_runtime"] += 1
+            else:
+                _COUNTERS["fallback_pcp" if _PCP_ACTIVE else "fallback_disabled"] += 1
             return orig(raw_keys, raw_positions, compressor_state_cache,
                         compressor_state_block_table, token_to_req, query_start_loc,
                         logical_positions, compressed_slots, compress_ratio, rope_cache,
@@ -309,6 +330,14 @@ def _store_pair(cache_a, slot_mapping, rows_a, cache_b, rows_b) -> None:
 
     cache_a, rows_a = normalise(cache_a, rows_a)
     cache_b, rows_b = normalise(cache_b, rows_b)
+    if _runtime_flag(_RUNTIME_STORE_FILE) is False:
+        import importlib
+
+        vendor = importlib.import_module("vllm_ascend.models.qwen4_exp.qsa")
+        vendor._store_qsa_cache_rows(cache_a, slot_mapping, rows_a)  # noqa: SLF001
+        vendor._store_qsa_cache_rows(cache_b, slot_mapping, rows_b)  # noqa: SLF001
+        _STORE_COUNTERS["single_calls"] += 1
+        return
     _STORE_COUNTERS["pair_calls"] += 1
     gbsa_store.store_rows_pair(cache_a, slot_mapping, rows_a, cache_b, slot_mapping, rows_b)
 
@@ -316,7 +345,7 @@ def _store_pair(cache_a, slot_mapping, rows_a, cache_b, rows_b) -> None:
 def install_store() -> Dict[str, Any]:
     """Patch the two vendor methods so each store pair becomes one launch."""
     global _STORE_INSTALLED
-    if not os.environ.get("TILEINFER_QWEN4_GBSA_STORE", "").strip().lower() in (
+    if not os.environ.get("TILEINFER_QWEN4_GBSA_STORE", "1").strip().lower() in (
             "1", "true", "yes", "on"):
         return _report({"installed": False, "store": False,
                         "reason": "disabled by TILEINFER_QWEN4_GBSA_STORE"}, store=True)
@@ -379,3 +408,142 @@ def reset_store_for_tests() -> None:
     _STORE_ORIG.clear()
     for key in _STORE_COUNTERS:
         _STORE_COUNTERS[key] = 0
+
+# --------------------------------------------------------------------------- #
+# ⑤+⑥ compress + raw/rope ring store: one persistent kernel with a core barrier
+# --------------------------------------------------------------------------- #
+# Gate: TILEINFER_QWEN4_GBSA_COMPRESS_STORE=1 (default auto: off when G2 is
+# installed, on when G2 is off/not installed).  The fused kernel runs vendor compress.
+_CS_ENV = "TILEINFER_QWEN4_GBSA_COMPRESS_STORE"
+_CS_ENABLED = False
+_CS_INSTALLED = False
+_CS_REASON = "not attempted"
+_CS_ORIG: Any = None
+_CS_SOURCE = ""
+_CS_COUNTERS: Dict[str, int] = {
+    "fused_calls": 0, "rows": 0, "fallback_non_fused": 0,
+    "fallback_pcp": 0, "kernel_errors": 0,
+}
+
+
+def compress_store_configure_from_env() -> Dict[str, Any]:
+    global _CS_ENABLED
+    raw = os.environ.get(_CS_ENV, "").strip()
+    if raw:
+        _CS_ENABLED = raw.lower() in ("1", "true", "yes", "on")
+    else:
+        # The fused kernel runs vendor compress, so it is only the default when G2
+        # did not install; with the shipped G2 default it stays off.
+        _CS_ENABLED = not _INSTALLED
+    return {"enabled": _CS_ENABLED, "default_from_g2": not raw}
+
+
+def compress_store_metrics() -> Dict[str, Any]:
+    return {
+        "installed": _CS_INSTALLED,
+        "reason": _CS_REASON,
+        **{k: v for k, v in _CS_COUNTERS.items()},
+    }
+
+
+def _cs_update_and_compress(self, token_k, positions, raw_metadata, compressed_metadata):
+    """Fused compress + raw/rope store, with the vendor method as the fallback."""
+    global _CS_REASON
+    if getattr(raw_metadata, "pcp_context", None) is not None:
+        _CS_COUNTERS["fallback_pcp"] += 1
+        return _CS_ORIG(self, token_k, positions, raw_metadata, compressed_metadata)
+    num_tokens = int(raw_metadata.num_actual_tokens)
+    if num_tokens <= 0:
+        return _CS_ORIG(self, token_k, positions, raw_metadata, compressed_metadata)
+    raw_key_cache = self.raw_key_cache.key_cache
+    rope_position_cache = self.raw_key_cache.rope_position_cache
+    compressed_cache = self.compressed_key_cache.kv_cache
+    try:
+        if rope_position_cache is None or not self._fused_norm_rope_eligible(
+                token_k, positions, compressed_cache):
+            _CS_COUNTERS["fallback_non_fused"] += 1
+            return _CS_ORIG(self, token_k, positions, raw_metadata, compressed_metadata)
+        import importlib
+
+        qsa_indexer = importlib.import_module("vllm.models.qwen4_exp.common.qsa_indexer")
+        position_rows = qsa_indexer.canonical_qsa_rope_positions(positions)[:num_tokens].to(
+            device=raw_key_cache.device)
+        rotary_cache = self.rotary_emb._match_cos_sin_cache_dtype(token_k)  # noqa: SLF001
+        section = list(getattr(self.rotary_emb, "mrope_section", []) or [0, 0, 0])
+        gbsa_compress_store.launch(
+            token_k[:num_tokens],
+            position_rows,
+            raw_key_cache,
+            rope_position_cache,
+            raw_metadata.block_table,
+            raw_metadata.token_to_req,
+            raw_metadata.query_start_loc,
+            raw_metadata.logical_positions,
+            compressed_metadata.slot_mapping,
+            self.k_layernorm.weight,
+            rotary_cache,
+            compressed_cache,
+            raw_metadata.slot_mapping,
+            vendor_source=_CS_SOURCE,
+            compress_ratio=self.compress_ratio,
+            norm_eps=self.k_layernorm.variance_epsilon,
+            mrope_h=section[1] if len(section) > 1 else 0,
+            mrope_w=section[2] if len(section) > 2 else 0,
+        )
+        _CS_COUNTERS["fused_calls"] += 1
+        _CS_COUNTERS["rows"] += num_tokens
+        return None
+    except Exception as exc:  # noqa: BLE001 - vendor fallback must win
+        _CS_COUNTERS["kernel_errors"] += 1
+        _CS_REASON = f"{type(exc).__name__}: {exc}"
+        return _CS_ORIG(self, token_k, positions, raw_metadata, compressed_metadata)
+
+
+def install_compress_store() -> Dict[str, Any]:
+    """Patch ``AscendQSAIndexer._update_and_compress`` once.  Never raises."""
+    global _CS_INSTALLED, _CS_REASON, _CS_ORIG, _CS_SOURCE
+    if _CS_INSTALLED:
+        return {"installed": True, "reason": _CS_REASON, **compress_store_metrics()}
+    compress_store_configure_from_env()
+    if not _CS_ENABLED:
+        _CS_REASON = (
+            "disabled by default (G2 installed; set COMPRESS=0 and COMPRESS_STORE=1 to use it)"
+            if _INSTALLED else f"disabled by {_CS_ENV}"
+        )
+        return {"installed": False, "reason": _CS_REASON, **compress_store_metrics()}
+    if _INSTALLED:
+        # The fused kernel runs the vendor compress body; an installed G2 patches a
+        # different compress launch that this wrapper bypasses.  Keep one at a time.
+        _CS_REASON = "conflicts with installed G2 (TILEINFER_QWEN4_GBSA_COMPRESS=1)"
+        return {"installed": False, "reason": _CS_REASON, **compress_store_metrics()}
+    try:
+        import importlib
+
+        model_qsa = importlib.import_module(_MODEL_MODULE)
+        source, rotary_dim, mrope_h, mrope_w = load_vendor()
+        ok, why = gbsa_compress_store.available(source)
+        if not ok:
+            _CS_REASON = why
+            return {"installed": False, "reason": _CS_REASON, **compress_store_metrics()}
+        _CS_SOURCE = source
+        _CS_ORIG = model_qsa.AscendQSAIndexer.__dict__.get("_update_and_compress")
+        if _CS_ORIG is None:
+            raise RuntimeError("AscendQSAIndexer._update_and_compress is not defined on the class")
+        model_qsa.AscendQSAIndexer._update_and_compress = _cs_update_and_compress
+        _CS_INSTALLED = True
+        _CS_REASON = "ok"
+        print(f"[tileinfer] gbsa_compress_store install: {compress_store_metrics()}", flush=True)
+        return {"installed": True, "reason": _CS_REASON, **compress_store_metrics()}
+    except Exception as exc:  # noqa: BLE001
+        _CS_REASON = f"{type(exc).__name__}: {exc}"
+        return {"installed": False, "reason": _CS_REASON, **compress_store_metrics()}
+
+
+def reset_compress_store_for_tests() -> None:
+    global _CS_INSTALLED, _CS_REASON, _CS_ORIG, _CS_SOURCE
+    _CS_INSTALLED = False
+    _CS_REASON = "not attempted"
+    _CS_ORIG = None
+    _CS_SOURCE = ""
+    for key in _CS_COUNTERS:
+        _CS_COUNTERS[key] = 0

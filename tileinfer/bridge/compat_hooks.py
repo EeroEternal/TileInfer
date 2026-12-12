@@ -236,6 +236,35 @@ HOOKS: Dict[str, CompatHook] = {
         evidence=".work/qwen4/design/P2_IMPL.md",
         notes="merges each 4->2 store pair into one launch",
     ),
+    "qwen4_gbsa_compress_store": CompatHook(
+        name="qwen4_gbsa_compress_store",
+        kind="monkeypatch",
+        target="vllm_ascend.models.qwen4_exp.qsa:AscendQSAIndexer._update_and_compress",
+        installer="tileinfer.bridge.qwen4_gbsa:install_compress_store",
+        disable_env="TILEINFER_DISABLE_QWEN4_GBSA",
+        delete_when="the vendor emits compress + raw/rope ring stores as one launch",
+        evidence="docs/notes/qwen4-sparse-attention.md",
+        notes=(
+            "persistent AIV grid runs the vendor compress body, syncs all vector cores, then "
+            "writes the raw/rope ring rows; token_k/position_rows are the staging source. "
+            "Only the fused norm/store path; PCP and non-fused keep the vendor sequence"
+        ),
+    ),
+    "qwen4_gbsa_union": CompatHook(
+        name="qwen4_gbsa_union",
+        kind="monkeypatch",
+        target="vllm_ascend.models.qwen4_exp.lightning_indexer:pack_qsa_group_indices_npu",
+        installer="tileinfer.bridge.qwen4_gbsa_union:install",
+        disable_env="TILEINFER_DISABLE_QWEN4_GBSA",
+        delete_when="QsaUnionInputs accepts the raw indexer groups directly",
+        evidence="docs/notes/qwen4-sparse-attention.md",
+        notes=(
+            "prefill-only: raw LightningIndexerV2 groups already carry -1 past the "
+            "complete-group boundary; Union re-derives the tail from visible_lengths, "
+            "so pack's first block_topk columns can be copied instead of packed. "
+            "Mixed prefill/decode and MTP skip_topk keep the vendor pack"
+        ),
+    ),
     "qwen4_sampler_topk": CompatHook(
         name="qwen4_sampler_topk",
         kind="monkeypatch",
@@ -377,6 +406,8 @@ BRINGUP_HOOKS: tuple[str, ...] = (
     "qwen4_moe_finalize",
     "qwen4_gbsa_compress",
     "qwen4_gbsa_store",
+    "qwen4_gbsa_compress_store",
+    "qwen4_gbsa_union",
     "qwen4_sampler_topk",
 )
 

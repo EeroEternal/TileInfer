@@ -55,3 +55,23 @@ trace_out/
 
 # 本仓库专属推送凭据(含 PAT,禁止入库)
 .git-credentials.local
+
+# 环境副本与研究产物（本地保留，不入 git）
+.venv_qwen4/
+
+# Qwen4 HC research-only prototypes/diagnostics (effective HC code is in tileinfer/)
+tools/qwen4_hc/bench_mix_ab.py
+tools/qwen4_hc/bench_phase0.py
+tools/qwen4_hc/bench_phases.py
+tools/qwen4_hc/diag_graph_break.py
+tools/qwen4_hc/diag_graph_break_dyn.py
+tools/qwen4_hc/hc_combine_bridge.py
+tools/qwen4_hc/hc_dispatch.py
+tools/qwen4_hc/hc_mix_opt.py
+tools/qwen4_hc/reference.py
+tools/qwen4_hc/verify_dispatch.py
+tools/qwen4_hc/triton_hc/hc_mix.py
+tests/test_qwen4_hc_mix_opt.py
+
+# HC raw A/B data (local evidence; archive docs point to it)
+docs/notes/archive/qwen4-hc/data/

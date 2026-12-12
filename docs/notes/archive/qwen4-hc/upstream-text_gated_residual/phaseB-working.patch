@@ -1,0 +1,62 @@
+diff --git a/mhc/text_gated_residual/op_host/text_gated_residual_tiling.cpp b/mhc/text_gated_residual/op_host/text_gated_residual_tiling.cpp
+index 5808fc47..a5564677 100644
+--- a/mhc/text_gated_residual/op_host/text_gated_residual_tiling.cpp
++++ b/mhc/text_gated_residual/op_host/text_gated_residual_tiling.cpp
+@@ -13,6 +13,7 @@
+ #include "platform/soc_spec.h"
+ 
+ #include <cstdint>
++#include <cstdio>
+ #include <cmath>
+ #include <limits>
+ #include <initializer_list>
+@@ -103,6 +104,7 @@ bool XDtypeOk(ge::DataType dt)
+ 
+ ge::graphStatus Tiling4TextGatedResidual(gert::TilingContext* context)
+ {
++    { static bool _tgr_marked=false; if(!_tgr_marked){ _tgr_marked=true; std::fprintf(stderr,"[TGR-CUSTOM] tiling v1 used\n"); std::fflush(stderr);} }
+     if (context == nullptr || context->GetPlatformInfo() == nullptr)
+         return ge::GRAPH_FAILED;
+     bool isDav2201 = false;
+diff --git a/mhc/text_gated_residual/op_kernel/arch35/kernel/hc_forward_mul_sum_kernel.hpp b/mhc/text_gated_residual/op_kernel/arch35/kernel/hc_forward_mul_sum_kernel.hpp
+index 255e1250..9fe94531 100644
+--- a/mhc/text_gated_residual/op_kernel/arch35/kernel/hc_forward_mul_sum_kernel.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch35/kernel/hc_forward_mul_sum_kernel.hpp
+@@ -42,6 +42,8 @@
+ #include "../block/block_epilogue_hc_v2.hpp"
+ #include "../../catlass_hc_forward_mul_sum_tiling_data.h"
+ 
++#define TGR_ABLATE_V2 0  // 0=enabled (good build); set 1 to ablate V2 for profiling
++
+ namespace Catlass::Gemm::Kernel {
+ constexpr uint32_t HC_A5_VECTOR_SUBBLOCK_COUNT = 2;
+ constexpr uint32_t HC_A5_SWIZZLE_TILE_GROUP = 3;
+@@ -489,7 +491,11 @@ struct HcForwardMulSumKernel {
+                     GM_ADDR upTask = ptrUp + static_cast<int64_t>(row) * d * static_cast<int64_t>(sizeof(Element));
+                     GM_ADDR mixedTask =
+                         params.ptrMixed + static_cast<int64_t>(row) * hidden * static_cast<int64_t>(sizeof(Element));
++#if !TGR_ABLATE_V2
+                     blockV2(resource, upTask, xnTask, mixedTask, actualM, channels, hidden, mTask);
++#else
++                    (void)upTask; (void)xnTask; (void)mixedTask;
++#endif
+                 }
+             }
+         }
+diff --git a/mhc/text_gated_residual/op_kernel/arch35/tiles/hc_forward_tiles.hpp b/mhc/text_gated_residual/op_kernel/arch35/tiles/hc_forward_tiles.hpp
+index 5c15fc92..a35e8505 100644
+--- a/mhc/text_gated_residual/op_kernel/arch35/tiles/hc_forward_tiles.hpp
++++ b/mhc/text_gated_residual/op_kernel/arch35/tiles/hc_forward_tiles.hpp
+@@ -46,11 +46,7 @@ struct TileGroupedRms {
+         PipeBarrier<PIPE_V>();
+         Adds(mean, mean, static_cast<ElementCompute>(eps), channels);
+         PipeBarrier<PIPE_V>();
+-        Sqrt(work, mean, channels);
+-        PipeBarrier<PIPE_V>();
+-        Duplicate(mean, static_cast<ElementCompute>(1.0f), channels);
+-        PipeBarrier<PIPE_V>();
+-        Div(mean, mean, work, channels);
++        Rsqrt(mean, mean, channels);
+         PipeBarrier<PIPE_V>();
+         for (uint32_t c = 0; c < channels; ++c) {
+             Muls(work[c * hidden], grouped[c * hidden], mean.GetValue(c), hidden);

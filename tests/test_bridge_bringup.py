@@ -48,6 +48,8 @@ def test_every_env_gated_feature_is_in_the_bringup_pass() -> None:
         "qwen4_moe_finalize",
         "qwen4_gbsa_compress",
         "qwen4_gbsa_store",
+        "qwen4_gbsa_compress_store",
+        "qwen4_gbsa_union",
         "qwen4_sampler_topk",
     }
     for name in compat_hooks.BRINGUP_HOOKS:
@@ -118,6 +120,8 @@ def test_the_report_is_one_line_per_process_with_every_feature(monkeypatch) -> N
         "hc_mix",
         "gbsa_compress",
         "gbsa_store",
+        "gbsa_compress_store",
+        "gbsa_union",
         "moe_down",
         "hc_combine",
         "sampler_topk",
@@ -125,7 +129,8 @@ def test_the_report_is_one_line_per_process_with_every_feature(monkeypatch) -> N
     line = selfreport.report_line(rows, pid=1234, rank=3)
     assert "\n" not in line
     assert line.startswith("[tileinfer] pid=1234 rank=3 features ")
-    for name in ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine", "sampler_topk"):
+    for name in ("hc_mix", "gbsa_compress", "gbsa_store", "gbsa_compress_store",
+                 "gbsa_union", "moe_down", "hc_combine", "sampler_topk"):
         assert f"{name}=" in line, line
 
 
