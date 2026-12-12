@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# H4 moved here from pre-commit on 2026-12-12.
+# Why: pre-commit read `.git/COMMIT_EDITMSG`, which with `git commit -F <file>` still holds the
+# PREVIOUS commit's message -- so the gate validated the wrong object (rule L23). A commit-msg
+# hook receives this commit's message path as $1, which is the object it claims to check.
+set -uo pipefail
+msg_file="${1:-}"
+[ -f "$msg_file" ] || exit 0
+if ! grep -Eq '[0-9]+([.][0-9]+)?[[:space:]]*(ms|us|µs|%|x|X|倍|TK?FLOPs?|TB/s|GB/s|tokens?/s|ms/步)' "$msg_file" \
+   && ! grep -Eq '(判死|no-go|NO-GO|REJECT|逐位|INVALID|口径|契约|规则|纪律)' "$msg_file"; then
+  echo >&2
+  echo "[commit-hygiene] 拒绝提交：提交信息里没有任何实测数字或判定词" >&2
+  echo "  写清这一阶段提升了什么（带单位）、或者判死了什么（带理由）。" >&2
+  echo "  规则见 docs/development-rules.md §12.2。" >&2
+  exit 1
+fi
+exit 0

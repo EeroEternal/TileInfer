@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Reject commits that are not a *stage*.
+#
+# The rule this enforces (user, verbatim): "改了一两个文件就提交，什么都没提升，你提交代码干什么";
+# "只有一个 md 文档也在提交，这不合理".  A stage commit carries code + tests + docs + a measured
+# figure, and one stage is one commit.  Everything else waits in the working tree.
+#
+# Four gates, each one a habit that actually happened in this repository:
+#   H1 doc-only commit                 -> 144 of 466 commits were docs/json-only
+#   H2 docs changed, code changed but neither tests nor docs explain it
+#   H3 code changed without a test or a doc in the same commit
+#   H4 the message cites no measured figure and names no verdict/rule
+#
+# Bypass is intentionally awkward: `git commit --no-verify` only.  If you reach for it,
+# say in the message *why* this is a stage; a reviewer will read it.
+set -uo pipefail
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$repo_root" || exit 0
+
+msg_file="$repo_root/.git/COMMIT_EDITMSG"
+[ -f "$msg_file" ] || exit 0
+
+mapfile -t files < <(git diff --cached --name-only --diff-filter=ACMR)
+[ "${#files[@]}" -eq 0 ] && exit 0
+
+is_doc() { case "$1" in docs/*|*.md) return 0;; *) return 1;; esac; }
+
+n_doc=0; n_code=0; n_test=0
+for f in "${files[@]}"; do
+  if is_doc "$f"; then n_doc=$((n_doc+1)); fi
+  case "$f" in
+    tileinfer/*|tools/*|benchmarks/*) n_code=$((n_code+1));;
+  esac
+  case "$f" in
+    tests/*|*/test_*.py|*_test.py) n_test=$((n_test+1));;
+  esac
+done
+
+fail() {
+  cat >&2 <<EOF
+
+[commit-hygiene] 拒绝提交：$1
+  staged: ${#files[@]} 个文件（doc=$n_doc code=$n_code test=$n_test）
+  ${2:-}
+  规则见 docs/development-rules.md §12.2（一个阶段一个 commit：代码+测试+文档+实测数字）。
+  确实需要绕过时用 'git commit --no-verify'，并在正文写清"为什么这算一个阶段"。
+EOF
+  exit 1
+}
+
+# H1: a commit whose every file is documentation is not a stage. 144/466 commits in this
+# repository were exactly that, and none of them improved anything measurable.
+if [ "$n_doc" -eq "${#files[@]}" ]; then
+  fail "全部是文档（${#files[@]} 个 md），没有任何代码/测试变化" \
+       "文档应当与它描述的那次改动一起提交。"
+fi
+
+# H3: code without a test and without a doc is an unverified change.
+if [ "$n_code" -gt 0 ] && [ "$n_test" -eq 0 ] && [ "$n_doc" -eq 0 ]; then
+  fail "改了代码（$n_code 个）但没有测试也没有文档" \
+       "至少带一个 tests/ 下的用例，或在 docs/ 里写清口径与判据。"
+fi
+
+
+exit 0

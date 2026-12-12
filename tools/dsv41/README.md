@@ -4,7 +4,7 @@
 所有脚本只**读** `/home/models/DeepSeek-V4.1-Flash`（含只读的 `inference/`，C4），
 不修改官方实现，也不与 Qwen3.6 竞争设备（纯 CPU / 头部读取）。
 
-事实基准文档：[`docs/notes/dsv41-facts.md`](../../docs/notes/dsv41-facts.md)。
+事实基准文档已退役：[`docs/archive-index.md`](../../docs/archive-index.md)（`dsv41-facts.md`；按表里的 sha 用 `git show` 取回全文）。
 
 ## 环境
 
@@ -138,7 +138,7 @@ $PY tools/dsv41/s2_layer_check.py --layers 2 --device npu
 `ref_cpu.py` 是 `inference/kernel.py` 六个 kernel 的 torch 转写（`act_quant` / `fp4_act_quant` /
 `fp8_gemm` / `fp4_gemm` / `sparse_attn` / `hc_split_sinkhorn`），逐条保留 ue8m0 幂次 scale、
 `6*2^-9` 下限、E2M1 网格 RN-even、`-1e30` 初始 max、概率转 bf16、sink 进分母等语义。
-设备侧已知不支持的算子与绕法见 `docs/notes/dsv41-facts.md` §22.4。
+设备侧已知不支持的算子与绕法见 `docs/archive-index.md`（原 `dsv41-facts.md` §22.4）。
 
 诊断三件套（设备侧偏差定位，结论见 facts §22.6）：
 

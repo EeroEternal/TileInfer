@@ -1,6 +1,6 @@
 """并发（--max-num-seqs >= 2）验证：正确性 + 每请求 TPOT（差分法）。
 
-背景（docs/notes/dsv41-perf-plan.md §13-§16）：本栈此前把整批当成单序列，`--max-num-seqs >= 2`
+背景（原 docs/notes/dsv41-perf-plan.md §13-§16，已归档；`git show 7092db0^:docs/notes/dsv41-perf-plan.md` 取回）：本栈此前把整批当成单序列，`--max-num-seqs >= 2`
 必然错乱。P3 接线后用 `VLLM_DSV41_MULTI_REQ=1` 启用按请求切分。
 
 口径：

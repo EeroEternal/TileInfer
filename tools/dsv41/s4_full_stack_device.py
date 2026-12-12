@@ -124,7 +124,7 @@ def main(argv=None) -> int:
     top5 = torch.topk(logits.flatten().float(), 5)
     printed = [(int(i), round(float(v), 3)) for i, v in zip(top5.indices.tolist(), top5.values.tolist())]
     token = int(logits.flatten().argmax())
-    # reference values for the vLLM bisect (see docs/notes/dsv41-vllm-integration-plan.md §23):
+    # reference values for the vLLM bisect (original docs/notes/dsv41-vllm-integration-plan.md §23, 已归档; `git show 7092db0^:docs/notes/dsv41-vllm-integration-plan.md`):
     # compare these against the DSV41_DEBUG line that the adapter prints in compute_logits
     _h = captured.get("h")
     if _h is not None:

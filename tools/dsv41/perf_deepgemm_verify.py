@@ -1,6 +1,6 @@
 """融合 fp8×fp4 GEMM（deep_gemm / DeepGEMM-Ascend）的数值与速度验证。
 
-契约（源码 + 实测确定，见 docs/notes/dsv41-perf-deepgemm-jit-note.md）：
+契约（源码 + 实测确定，见原 docs/notes/dsv41-perf-deepgemm-jit-note.md，已归档；`git show 7092db0^:docs/notes/dsv41-perf-deepgemm-jit-note.md` 取回）：
     a = (fp8_e4m3fn [M, K],  sf fp32 [M, K/gran_k])
     b = (int8        [N, K/2], sf fp32 [N, K/gran_k])   # int8 是 packed-FP4 的规范存储
     d = bf16 或 fp32 [M, N]

@@ -1,6 +1,6 @@
 """Probe: can ``deep_gemm.fp8_fp4_gemm_nt`` replace our unpack+scale+bmm path on this NPU?
 
-Why this matters (see ``docs/notes/dsv41-perf-plan.md``): our MoE expert GEMM currently spends
+Why this matters (original ``docs/notes/dsv41-perf-plan.md`` is archived, 已归档; `git show 7092db0^:docs/notes/dsv41-perf-plan.md`): our MoE expert GEMM currently spends
 0.80 ms unpacking fp4 + 0.42 ms broadcasting the block scale + 0.18 ms on the bmm per layer/GEMM
 (~1.40 ms).  DeepSeek's own production framework (DeepInfer, ``layers/linear.py``) does the same
 computation in one call:

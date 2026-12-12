@@ -33,7 +33,7 @@ npu-smi info 2>/dev/null | sed -n '/HBM-Usage/,+3p' | tail -n 1
 echo "== 2. 启动对话服务（max-model-len=${MAXLEN}，带 chat template）=="
 cd "$REPO" || exit 1
 # DSV41_MOE_GROUPED=auto: prefill 侧 MoE 分组 GEMM，实测 -24.5%（受控中位数，
-# docs/notes/dsv41-perf-moe-ab.md §6）；1 行输入时自动退回原路径。
+# docs/archive-index.md（原 `dsv41-perf-moe-ab.md` §6））；1 行输入时自动退回原路径。
 export PYTHONDONTWRITEBYTECODE=1 VLLM_PLUGINS=tileinfer VLLM_DSV41=1 DSV41_MOE_GROUPED=auto
 setsid bash -c "exec '$PY' -m vllm.entrypoints.openai.api_server \
   --model '$MODEL' --served-model-name dsv41 --trust-remote-code \

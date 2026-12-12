@@ -1,7 +1,7 @@
 #!/bin/bash
 # 修补 deep_gemm 的 Ascend 头文件：把 `ascendc_assert` 降级为空实现。
 #
-# 背景（见 docs/notes/dsv41-perf-deepgemm-jit-note.md）：
+# 背景（见 docs/archive-index.md，原 `dsv41-perf-deepgemm-jit-note.md`）：
 #   deep_gemm 0.1.1 的 Ascend 头文件用了 `ascendc_assert(cond, fmt, ...)`，
 #   而本机的 CANN（ASCEND_HOME_PATH=/home/dlb/Ascend/install/cann-9.3.0）的
 #   asc/include/c_api/*.h 并没有定义它，于是 JIT 编译直接失败：
