@@ -194,9 +194,18 @@ def test_gate_pcp_uses_the_original_grid() -> None:
     assert qwen4_gbsa._COUNTERS["fallback_pcp"] == 1
 
 
-def test_install_is_fail_closed_by_default(monkeypatch) -> None:
-    qwen4_hc_env = "TILEINFER_QWEN4_GBSA_COMPRESS"
-    monkeypatch.delenv(qwen4_hc_env, raising=False)
+def test_g2_is_enabled_by_default_and_env_can_disable(monkeypatch) -> None:
+    env = "TILEINFER_QWEN4_GBSA_COMPRESS"
+    monkeypatch.delenv(env, raising=False)
+    qwen4_gbsa.reset_for_tests()
+    assert qwen4_gbsa.configure_from_env()["enabled"] is True
+    monkeypatch.setenv(env, "0")
+    qwen4_gbsa.reset_for_tests()
+    assert qwen4_gbsa.configure_from_env()["enabled"] is False
+
+
+def test_install_is_fail_closed_when_disabled(monkeypatch) -> None:
+    monkeypatch.setenv("TILEINFER_QWEN4_GBSA_COMPRESS", "0")
     qwen4_gbsa.reset_for_tests()
     status = qwen4_gbsa.install()
     assert status["installed"] is False

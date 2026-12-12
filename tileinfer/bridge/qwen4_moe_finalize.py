@@ -43,8 +43,8 @@ Env
 ``TILEINFER_DISABLE_QWEN4_MOE_FINALIZE=1``
     no hook at all: the vendor method is left untouched and the custom op is not registered.
 ``TILEINFER_QWEN4_MOE_FINALIZE_MODE=vendor|auto|ours``
-    ``vendor`` (default, shipped) - nothing is installed.
-    ``auto``   - ours only inside the measured decode band (``T <= moe_finalize.BAND_T``).
+    ``auto``   (default) - ours only inside the measured decode band (``T <= moe_finalize.BAND_T``).
+    ``vendor`` - nothing is installed.
     ``ours``   - ours for every shape the kernel can frame (``T <= moe_finalize.MAX_T``).
 
 ``allow_in_graph``: deliberately **absent**, with the same measurement that removed it from

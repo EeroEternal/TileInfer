@@ -3,7 +3,7 @@
 Contract under test (no service, no device, no card):
 
 * every feature is always on **one** line - the line never filters, because a missing column is
-  a bug of its own (four when this contract was written, five since P7 added ``hc_combine``);
+  a bug of its own (five when this contract was written, six since the sampler hook);
 * the status word distinguishes ``installed`` / ``requested-but-not-installed`` /
   ``not-requested`` and carries a short reason;
 * a requested-but-not-installed feature still gets its own extra WARNING with the full reason;
@@ -20,7 +20,14 @@ import pytest
 
 from tileinfer.bridge import selfreport
 
-FEATURES = ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine")
+FEATURES = (
+    "hc_mix",
+    "gbsa_compress",
+    "gbsa_store",
+    "moe_down",
+    "hc_combine",
+    "sampler_topk",
+)
 
 _MISSING_REASON = (
     "install() was never called in this rank: TILEINFER_QWEN4_GBSA_STORE=1, "
@@ -29,7 +36,7 @@ _MISSING_REASON = (
 
 
 def _report_rows() -> list[dict]:
-    """A report dict with exactly one requested=1 / installed=0."""
+    """An all-feature report dict with exactly one requested=1 / installed=0."""
     return [
         {"feature": "hc_mix", "env": "TILEINFER_QWEN4_HC_MIX",
          "requested": True, "installed": True, "reason": "mode=g2"},
@@ -43,6 +50,9 @@ def _report_rows() -> list[dict]:
         {"feature": "hc_combine", "env": "TILEINFER_QWEN4_HC_COMBINE",
          "requested": False, "installed": False,
          "reason": "disabled by default: set TILEINFER_QWEN4_HC_COMBINE=1 to opt in"},
+        {"feature": "sampler_topk", "env": "TILEINFER_QWEN4_SAMPLER_TOPK",
+         "requested": False, "installed": False,
+         "reason": "disabled by TILEINFER_QWEN4_SAMPLER_TOPK"},
     ]
 
 
@@ -52,7 +62,7 @@ def test_one_line_names_every_feature_and_flags_the_missing_one() -> None:
     # one line, and it is the contracted line - pid and rank included
     assert "\n" not in line
     assert line.startswith("[tileinfer] pid=4321 rank=2 features ")
-    # every feature column, no filtering, each exactly once
+    # exactly one column per feature, no filtering, each exactly once
     tokens = line.split()
     assert tokens[:4] == ["[tileinfer]", "pid=4321", "rank=2", "features"]
     columns = re.findall(
@@ -97,6 +107,7 @@ def test_rendering_before_any_install_is_stable(monkeypatch) -> None:
         "TILEINFER_QWEN4_MOE_DOWN",
         "TILEINFER_QWEN4_HC_COMBINE",
         "TILEINFER_DISABLE_QWEN4_HC_COMBINE",
+        "TILEINFER_QWEN4_SAMPLER_TOPK",
     ):
         monkeypatch.delenv(name, raising=False)
     for name in selfreport._RANK_ENVS:

@@ -38,9 +38,16 @@ logger = logging.getLogger("tileinfer.bridge")
 _TRUE = {"1", "true", "yes", "on"}
 
 #: The features this report is contracted to name on every line, in this order.  ``hc_combine``
-#: (P7) is here from the start even though it is opt-in: an opt-in feature is exactly the kind
-#: whose "the switch is on and nothing happened" failure must be visible.
-KNOWN_FEATURES = ("hc_mix", "gbsa_compress", "gbsa_store", "moe_down", "hc_combine")
+#: (P7) and ``sampler_topk`` are opt-in: an opt-in feature is exactly the kind whose
+#: "the switch is on and nothing happened" failure must be visible.
+KNOWN_FEATURES = (
+    "hc_mix",
+    "gbsa_compress",
+    "gbsa_store",
+    "moe_down",
+    "hc_combine",
+    "sampler_topk",
+)
 
 STATUS_INSTALLED = "installed"
 STATUS_REQUESTED_NOT_INSTALLED = "requested-but-not-installed"
@@ -169,6 +176,26 @@ def feature_states() -> List[Dict[str, Any]]:
         ),
         state=store,
     )
+    cs = _block("tileinfer.bridge.qwen4_gbsa", "compress_store_metrics")
+    cs_installed = bool(cs.get("installed"))
+    add(
+        "gbsa_compress_store",
+        "TILEINFER_QWEN4_GBSA_COMPRESS_STORE",
+        requested=_truthy("TILEINFER_QWEN4_GBSA_COMPRESS_STORE"),
+        installed=cs_installed,
+        reason=str(cs.get("reason") or ("ok" if cs_installed else "not installed")),
+        state=cs,
+    )
+    union = _block("tileinfer.bridge.qwen4_gbsa_union")
+    union_installed = bool(union.get("installed"))
+    add(
+        "gbsa_union",
+        "TILEINFER_QWEN4_GBSA_UNION_FUSE",
+        requested=_truthy("TILEINFER_QWEN4_GBSA_UNION_FUSE"),
+        installed=union_installed,
+        reason=str(union.get("reason") or ("ok" if union_installed else "not installed")),
+        state=union,
+    )
 
     md = _block("tileinfer.bridge.qwen4_moe_down")
     md_installed = bool(md.get("installed"))
@@ -190,6 +217,17 @@ def feature_states() -> List[Dict[str, Any]]:
         installed=hcc_installed,
         reason=str(hcc.get("reason") or ("ok" if hcc_installed else "not installed")),
         state=hcc,
+    )
+
+    sm = _block("tileinfer.bridge.qwen4_sampler")
+    sm_installed = bool(sm.get("installed"))
+    add(
+        "sampler_topk",
+        "TILEINFER_QWEN4_SAMPLER_TOPK",
+        requested=_truthy("TILEINFER_QWEN4_SAMPLER_TOPK"),
+        installed=sm_installed,
+        reason=str(sm.get("reason") or ("ok" if sm_installed else "not installed")),
+        state=sm,
     )
     return rows
 
